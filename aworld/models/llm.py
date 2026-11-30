@@ -154,11 +154,9 @@ def _optional_runtime_identity(value: Any) -> str | None:
 
 # Predefined model names for common providers
 MODEL_NAMES = {
-    "anthropic": [
-        "claude-3-5-sonnet-20241022",
-        "claude-3-5-sonnet-20240620",
-        "claude-3-opus-20240229",
-    ],
+    # Matched as a prefix, so every Claude model id (claude-sonnet-4-6,
+    # claude-opus-4-7, ...) resolves to the Anthropic provider.
+    "anthropic": ["claude-"],
     "openai": ["gpt-4o", "gpt-4", "gpt-3.5-turbo", "o3-mini", "gpt-4o-mini"],
     "azure_openai": ["gpt-4", "gpt-4-turbo", "gpt-4o", "gpt-35-turbo"],
 }
