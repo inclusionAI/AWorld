@@ -35,6 +35,7 @@ from . import cron_cmd
 from . import dispatch
 from . import tasks
 from . import async_cmd
+from . import steer_cmd
 from . import plugins_cmd
 from . import evaluation_cmd
 from . import optimize_cmd
@@ -49,6 +50,7 @@ __all__ = [
     "dispatch",
     "tasks",
     "async_cmd",
+    "steer_cmd",
     "plugins_cmd",
     "evaluation_cmd",
     "optimize_cmd",

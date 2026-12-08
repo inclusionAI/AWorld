@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable
-from contextlib import AsyncExitStack, aclosing
+from contextlib import aclosing
 from datetime import datetime
 from functools import partial
 from inspect import Parameter, isawaitable, signature
@@ -16,12 +16,14 @@ from aworld.core.context.session_resume import finalize_interrupted_run
 from aworld.runner import Runners
 
 from aworld_gateway.agent_resolver import AgentResolver
+from aworld_gateway.async_push import AsyncPushBridge, ChannelReplyTarget, build_wakeup_delivery_id
 from aworld_gateway.config.models import ChannelConfigMap
 from aworld_gateway.logging import get_gateway_logger
 from aworld_gateway.session_binding import SessionBinding
+from aworld_gateway.session_scheduler import SessionRunScheduler
 from aworld_gateway.types import InboundEnvelope, OutboundEnvelope
 from aworld_cli.core.command_bridge import CommandBridge
-from aworld_cli.commands.async_cmd import is_async_session_command
+from aworld_cli.commands.async_cmd import is_session_control_command
 from aworld_cli.core.session_store import CliSessionStore
 from aworld_cli.core.tool_filter import temporary_tool_filter
 from aworld_cli.steering import STEERING_CAPTURED_ACK, SessionSteeringRuntime, SteeringStrategy
@@ -56,7 +58,8 @@ class AgentBackend(Protocol):
 
 class LocalCliAgentBackend:
     def __init__(
-        self, registry_cls: Any = None, executor_cls: Any = None, *, cli_mode: str | None = None
+        self, registry_cls: Any = None, executor_cls: Any = None, *, cli_mode: str | None = None,
+        workspace_path: str | Path | None = None, async_push_bridge: AsyncPushBridge | None = None,
     ) -> None:
         if registry_cls is None:
             from aworld_cli.core.agent_registry import LocalAgentRegistry
@@ -71,11 +74,18 @@ class LocalCliAgentBackend:
         self._executor_cls = executor_cls
         self._cli_async_mode = cli_mode
         self._session_async_modes: dict[str, str] = {}
-        self._async_session_store = CliSessionStore()
+        self._async_push = async_push_bridge or AsyncPushBridge.for_workspace(workspace_path)
+        self._workspace_path = Path(workspace_path or self._async_push.workspace_path).resolve()
+        self._async_session_store = CliSessionStore(
+            root=self._workspace_path if workspace_path is not None or async_push_bridge is not None else None,
+        )
         self._session_runtime_by_id: dict[str, SessionSteeringRuntime] = {}
-        self._active_run_by_session: dict[str, asyncio.Task[Any]] = {}
-        self._session_state_lock = asyncio.Lock()
+        self._scheduler = SessionRunScheduler()
         self._session_wakeup_callbacks: dict[str, Callable[[str], Any]] = {}
+
+    @property
+    def async_push_bridge(self) -> AsyncPushBridge:
+        return self._async_push
 
     def register_session_wakeup_callback(
         self, session_id: str, callback: Callable[[str], Any] | None,
@@ -95,86 +105,176 @@ class LocalCliAgentBackend:
         on_output: Callable[[Any], Any] | None = None,
         allowed_tools: list[str] | None = None,
         channel_enable_async: bool | None = None,
+        reply_target: ChannelReplyTarget | None = None,
+        session_generation: int = 0,
     ) -> str:
         runtime = self._runtime_for_session(session_id)
-        current_task = asyncio.current_task()
-        async with self._session_state_lock:
-            active_task = self._active_run_by_session.get(session_id)
-            if active_task is not None and active_task.done():
-                self._active_run_by_session.pop(session_id, None)
-                active_task = None
-            if active_task is not None and active_task is not current_task:
-                return self._queue_session_steering(
-                    runtime=runtime,
-                    session_id=session_id,
-                    text=text,
-                )
-            if active_task is None:
-                self._active_run_by_session[session_id] = current_task
-        executor = None
-        stack = AsyncExitStack()
         registry = SubTaskRegistry.for_workspace(runtime.workspace_path)
-        try:
-            await stack.enter_async_context(registry.parent_turn(session_id))
-            agent = self._registry_cls.get_agent(agent_id)
-            if agent is None:
-                raise ValueError(f"Agent not found: {agent_id}")
 
-            context_config = getattr(agent, "context_config", None)
-            swarm = await self._get_swarm(agent)
-
-            executor = self._executor_cls(
-                swarm=swarm,
-                context_config=context_config,
-                session_id=session_id,
-                hooks=getattr(agent, "hooks", None),
-            )
-            executor._base_runtime = runtime
-            executor._allow_session_steering_checkpoints = True
-            executor._cli_async_mode = self._cli_async_mode
-            executor._agent_enable_async = getattr(agent, "enable_async", None)
-            executor._channel_enable_async = channel_enable_async
-            executor._session_async_modes = self._session_async_modes
-            executor._async_session_store = self._async_session_store
-            executor._parent_turn_managed = True
-            resolve_policy = getattr(executor, "resolve_session_async_policy", None)
-            run_wakeup = getattr(executor, "run_subtask_wakeup", None)
-            if callable(resolve_policy) and callable(run_wakeup):
-                policy = await resolve_policy(session_id)
-
-                async def wakeup(root_id, envelopes):
-                    async def emit(answer):
-                        callback = self._session_wakeup_callbacks.get(root_id)
-                        if callback is not None:
-                            result = callback(answer)
-                            if isawaitable(result):
-                                await result
-
-                    with temporary_tool_filter(swarm, allowed_tools):
-                        await run_wakeup(root_id, envelopes, on_answer=emit)
-
-                registry.register_wakeup_handler(
-                    session_id, wakeup,
-                    enabled=policy.enabled and policy.enable_wakeup_merge and not policy.one_shot_host,
-                )
+        async def run_turn() -> str:
             runtime._steering.begin_task(session_id, f"gateway-{session_id}")
+            try:
+                async with registry.parent_turn(session_id, session_generation=session_generation):
+                    if reply_target is not None:
+                        self._async_push.binding_store.bind_session(session_id, reply_target)
+                        registry.register_pre_launch_binding(session_id, self._bind_subtask_reply_target)
+                    executor, swarm = await self._build_executor(
+                        agent_id, session_id, runtime, channel_enable_async, reply_target, session_generation,
+                    )
+                    try:
+                        await self._register_session_wakeup(
+                            executor, registry, agent_id=agent_id, session_id=session_id,
+                            runtime=runtime, allowed_tools=allowed_tools,
+                            channel_enable_async=channel_enable_async, session_generation=session_generation,
+                        )
+                        with temporary_tool_filter(swarm, allowed_tools):
+                            return await self._run_with_session_steering(
+                                executor=executor, text=text, session_id=session_id, on_output=on_output,
+                            )
+                    finally:
+                        await self._cleanup_executor(executor)
+            finally:
+                runtime._steering.end_task(session_id)
+
+        def steer() -> str:
+            command, _, directive = text.strip().partition(" ")
+            if command.lower() == "/interrupt":
+                self.interrupt_session(session_id, text=directive.strip() or None)
+            elif text.strip() in {"停止", "暂停"} or text.strip().startswith("暂停并"):
+                return self._queue_session_steering(
+                    runtime=runtime, session_id=session_id, text=text, strategy="interrupt",
+                )
+            else:
+                return self._queue_session_steering(runtime=runtime, session_id=session_id, text=text)
+            return STEERING_CAPTURED_ACK
+
+        return await self._scheduler.submit_user_message(
+            session_id, run_turn=run_turn, on_steer_running_user=steer,
+        )
+
+    def _bind_subtask_reply_target(self, record) -> None:
+        if record.reply_target is not None:
+            self._async_push.binding_store.bind_subtask(
+                record.sub_task_id, ChannelReplyTarget.from_dict(record.reply_target),
+            )
+
+    async def _register_session_wakeup(
+        self, executor, registry, *, agent_id, session_id, runtime, allowed_tools,
+        channel_enable_async, session_generation,
+    ) -> None:
+        resolve_policy = getattr(executor, "resolve_session_async_policy", None)
+        if not callable(resolve_policy) or not callable(getattr(executor, "run_subtask_wakeup", None)):
+            return
+        policy = await resolve_policy(session_id)
+
+        async def wakeup(root_id, envelopes):
+            await self._run_wakeup_turn(
+                registry, root_id, envelopes, agent_id=agent_id,
+                runtime=runtime, allowed_tools=allowed_tools,
+                channel_enable_async=channel_enable_async,
+                session_generation=session_generation,
+            )
+
+        async def schedule(run_wakeup):
+            return await self._scheduler.submit_subtask_wakeup(session_id, run_wakeup=run_wakeup)
+
+        registry.register_wakeup_handler(
+            session_id, wakeup, session_generation=session_generation, schedule=schedule,
+            enabled=policy.enabled and policy.enable_wakeup_merge and not policy.one_shot_host,
+        )
+
+    async def _build_executor(
+        self, agent_id, session_id, runtime, channel_enable_async, reply_target, session_generation,
+    ):
+        agent = self._registry_cls.get_agent(agent_id)
+        if agent is None:
+            raise ValueError(f"Agent not found: {agent_id}")
+        swarm = await self._get_swarm(agent)
+        executor = self._executor_cls(
+            swarm=swarm, context_config=getattr(agent, "context_config", None),
+            session_id=session_id, hooks=getattr(agent, "hooks", None),
+        )
+        executor._base_runtime = runtime
+        executor._allow_session_steering_checkpoints = True
+        executor._cli_async_mode = self._cli_async_mode
+        executor._agent_enable_async = getattr(agent, "enable_async", None)
+        executor._channel_enable_async = channel_enable_async
+        executor._session_async_modes = self._session_async_modes
+        executor._async_session_store = self._async_session_store
+        executor._parent_turn_managed = True
+        executor._working_directory = str(self._workspace_path)
+        executor._channel_reply_target = reply_target
+        executor._session_generation = session_generation
+        build_task = getattr(executor, "_build_task", None)
+        if build_task is not None and (reply_target is not None or session_generation):
+            async def build_bound_task(*args, **kwargs):
+                task = await build_task(*args, **kwargs)
+                context = task.context
+                if getattr(context, "context_info", None) is None:
+                    context.context_info = {}
+                context.session_generation = session_generation
+                context.context_info["session_generation"] = session_generation
+                if reply_target is not None:
+                    context.context_info["channel_reply_target"] = reply_target.to_dict()
+                return task
+
+            executor._build_task = build_bound_task
+        return executor, swarm
+
+    async def _run_wakeup_turn(
+        self, registry, root_id, envelopes, *, agent_id, runtime, allowed_tools,
+        channel_enable_async, session_generation,
+    ) -> None:
+        delivery_id = build_wakeup_delivery_id(root_id, [env.envelope_id for env in envelopes])
+        target = self._async_push.binding_store.resolve_target(
+            session_id=root_id, sub_task_id=envelopes[0].sub_task_id,
+        )
+        if self._async_push.outbox.get_record(delivery_id) is not None:
+            return
+        executor, swarm = await self._build_executor(
+            agent_id, root_id, runtime, channel_enable_async, target, session_generation,
+        )
+        try:
             with temporary_tool_filter(swarm, allowed_tools):
-                return await self._run_with_session_steering(
-                    executor=executor,
-                    text=text,
-                    session_id=session_id,
-                    on_output=on_output,
+                answer = await executor.run_subtask_wakeup(root_id, envelopes, on_answer=lambda _: None)
+            if registry.is_generation_retired(root_id, session_generation):
+                return
+            if target is not None:
+                await self._async_push.enqueue_and_deliver(
+                    delivery_id=delivery_id, target=target, text=answer,
+                    media_requests=self._wakeup_media_requests(target, envelopes),
                 )
         finally:
+            await self._cleanup_executor(executor)
+        callback = self._session_wakeup_callbacks.get(root_id)
+        if callback is not None:
             try:
-                runtime._steering.end_task(session_id)
-                await self._release_active_session(session_id, current_task)
-                if executor is not None and hasattr(executor, "cleanup_resources"):
-                    cleanup_result = executor.cleanup_resources()
-                    if isawaitable(cleanup_result):
-                        await cleanup_result
-            finally:
-                await stack.aclose()
+                result = callback(answer)
+                if isawaitable(result):
+                    await result
+            except Exception:
+                logger.exception(f"Subtask wake-up callback failed for session={root_id}")
+
+    @staticmethod
+    def _wakeup_media_requests(target, envelopes) -> list:
+        if target.channel != "wechat":
+            return []
+        from aworld_gateway.channels.wechat.media import OutboundMediaRequest, extract_local_file_path
+
+        return [
+            OutboundMediaRequest(path)
+            for envelope in envelopes
+            for ref in envelope.artifact_refs
+            if (path := extract_local_file_path(ref)) is not None
+        ]
+
+    @staticmethod
+    async def _cleanup_executor(executor) -> None:
+        cleanup = getattr(executor, "cleanup_resources", None)
+        if callable(cleanup):
+            result = cleanup()
+            if isawaitable(result):
+                await result
 
     @staticmethod
     async def _get_swarm(agent: Any):
@@ -207,6 +307,52 @@ class LocalCliAgentBackend:
             ),
         )
 
+    def session_control_runtime(
+        self, *, agent_id: str, channel_enable_async: bool | None, session_id: str,
+        reply_target: ChannelReplyTarget | None = None, session_generation: int = 0,
+    ):
+        from aworld_cli.core.background_task_manager import BackgroundTaskManager
+
+        runtime = self.async_command_runtime(agent_id=agent_id, channel_enable_async=channel_enable_async)
+        manager = BackgroundTaskManager(session_id, workspace_path=self._workspace_path)
+        runtime.background_task_manager = manager
+        runtime.enqueue_session_steering = self.enqueue_session_steering
+        runtime.interrupt_session = self.interrupt_session
+        runtime.resume_background_subtask = partial(
+            self._resume_background_subtask, manager=manager, agent_id=agent_id,
+            session_id=session_id, channel_enable_async=channel_enable_async,
+            reply_target=reply_target, session_generation=session_generation,
+        )
+        return runtime
+
+    async def _resume_background_subtask(
+        self, task_id, directive, *, manager, agent_id, session_id,
+        channel_enable_async, reply_target, session_generation,
+    ) -> None:
+        from aworld_cli.core.background_task_manager import BackgroundTaskManager
+
+        registry = SubTaskRegistry.for_workspace(self._workspace_path)
+        record = registry.get_record(session_id, task_id)
+        if record is None or registry.get_handle(session_id, task_id) is not None:
+            await manager.resume_task(task_id, directive)
+            return
+        runtime = self._runtime_for_session(session_id)
+        executor, _ = await self._build_executor(
+            agent_id, session_id, runtime, channel_enable_async, reply_target, session_generation,
+        )
+        try:
+            if reply_target is not None:
+                self._async_push.binding_store.bind_session(session_id, reply_target)
+                registry.register_pre_launch_binding(session_id, self._bind_subtask_reply_target)
+            await self._register_session_wakeup(
+                executor, registry, agent_id=agent_id, session_id=session_id, runtime=runtime,
+                allowed_tools=None, channel_enable_async=channel_enable_async, session_generation=session_generation,
+            )
+            resume_manager = BackgroundTaskManager(session_id, workspace_path=self._workspace_path, executor=executor)
+            await resume_manager.resume_task(task_id, directive)
+        finally:
+            await self._cleanup_executor(executor)
+
     async def _resolve_session_async_policy(
         self, session_id: str, *, agent_id: str, channel_enable_async: bool | None
     ):
@@ -226,19 +372,9 @@ class LocalCliAgentBackend:
     def _runtime_for_session(self, session_id: str) -> SessionSteeringRuntime:
         runtime = self._session_runtime_by_id.get(session_id)
         if runtime is None:
-            runtime = SessionSteeringRuntime(workspace_path=str(Path.cwd()))
+            runtime = SessionSteeringRuntime(workspace_path=str(self._workspace_path))
             self._session_runtime_by_id[session_id] = runtime
         return runtime
-
-    async def _release_active_session(
-        self,
-        session_id: str,
-        task: asyncio.Task[Any] | None,
-    ) -> None:
-        async with self._session_state_lock:
-            active_task = self._active_run_by_session.get(session_id)
-            if active_task is task:
-                self._active_run_by_session.pop(session_id, None)
 
     def _queue_session_steering(
         self,
@@ -258,6 +394,16 @@ class LocalCliAgentBackend:
         )
         return STEERING_CAPTURED_ACK
 
+    def enqueue_session_steering(self, session_id: str, text: str, *, strategy: SteeringStrategy = "enqueue") -> bool:
+        runtime = self._session_runtime_by_id.get(session_id)
+        if (
+            self._scheduler.get_slot_state(session_id) != "RUNNING_USER"
+            or runtime is None or not runtime.steering_snapshot(session_id).get("active")
+        ):
+            return False
+        self._queue_session_steering(runtime=runtime, session_id=session_id, text=text, strategy=strategy)
+        return True
+
     def interrupt_session(
         self,
         session_id: str,
@@ -268,7 +414,7 @@ class LocalCliAgentBackend:
         target_task_epoch: int | None = None,
     ) -> bool:
         runtime = self._session_runtime_by_id.get(session_id)
-        if runtime is None:
+        if runtime is None or self._scheduler.get_slot_state(session_id) != "RUNNING_USER":
             return False
         return runtime._steering.request_interrupt(
             session_id,
@@ -579,18 +725,21 @@ class GatewayRouter:
         self._agent_backend = agent_backend
         self._command_bridge = command_bridge or CommandBridge()
         self._channels_config = channels_config
+        self.async_push_bridge = getattr(agent_backend, "async_push_bridge", None)
         try:
             parameters = signature(agent_backend.run).parameters.values()
         except (TypeError, ValueError):
             parameters = ()
-        self._backend_accepts_channel_async = any(
-            parameter.kind == Parameter.VAR_KEYWORD
-            or (
-                parameter.name == "channel_enable_async"
-                and parameter.kind in (Parameter.KEYWORD_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
-            )
-            for parameter in parameters
-        )
+        self._backend_accepts_extra_kwargs = any(p.kind == Parameter.VAR_KEYWORD for p in parameters)
+        self._backend_keywords = {
+            p.name for p in parameters if p.kind in (Parameter.KEYWORD_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
+        }
+
+    def _backend_options(self, **kwargs) -> dict:
+        return {
+            key: value for key, value in kwargs.items()
+            if self._backend_accepts_extra_kwargs or key in self._backend_keywords
+        }
 
     async def handle_inbound(
         self,
@@ -602,6 +751,7 @@ class GatewayRouter:
         matched_route_agent_id: str | None = None,
         on_output: Callable[[Any], Any] | None = None,
         channel_enable_async: bool | None = None,
+        on_session_resolved: Callable[[str], None] | None = None,
     ) -> OutboundEnvelope:
         logger.info(
             "Gateway router inbound "
@@ -625,6 +775,8 @@ class GatewayRouter:
             conversation_type=inbound.conversation_type,
             conversation_id=session_binding_conversation_id,
         )
+        if on_session_resolved is not None:
+            on_session_resolved(session_id)
         logger.info(
             "Gateway router resolved "
             f"agent={resolved_agent_id} session={session_id} "
@@ -635,16 +787,34 @@ class GatewayRouter:
             channel = getattr(self._channels_config, inbound.channel, None)
             channel_enable_async = getattr(channel, "enable_async", None)
         channel_kwargs = {}
-        if channel_enable_async is not None and self._backend_accepts_channel_async:
-            channel_kwargs["channel_enable_async"] = channel_enable_async
+        generation = 0
+        target = None
+        if channel_enable_async is not None:
+            channel_kwargs.update(self._backend_options(channel_enable_async=channel_enable_async))
+        if inbound.channel == "wechat":
+            generation = int(inbound.metadata.get("session_generation") or 0)
+            target = ChannelReplyTarget(
+                channel=inbound.channel, account_id=inbound.account_id,
+                conversation_type=inbound.conversation_type, chat_id=inbound.conversation_id,
+                sender_id=inbound.sender_id, session_id=session_id, session_generation=generation,
+                agent_id=resolved_agent_id,
+            )
+            channel_kwargs.update(self._backend_options(reply_target=target, session_generation=generation))
 
         command_runtime = None
-        if is_async_session_command(inbound.text):
-            build_runtime = getattr(self._agent_backend, "async_command_runtime", None)
+        if is_session_control_command(inbound.text):
+            build_runtime = getattr(self._agent_backend, "session_control_runtime", None)
             if callable(build_runtime):
                 command_runtime = build_runtime(
-                    agent_id=resolved_agent_id, channel_enable_async=channel_enable_async
+                    agent_id=resolved_agent_id, channel_enable_async=channel_enable_async,
+                    session_id=session_id, reply_target=target, session_generation=generation,
                 )
+            else:
+                build_runtime = getattr(self._agent_backend, "async_command_runtime", None)
+                if callable(build_runtime):
+                    command_runtime = build_runtime(
+                        agent_id=resolved_agent_id, channel_enable_async=channel_enable_async,
+                    )
 
         async def _execute_prompt_command(
             *,
@@ -656,17 +826,17 @@ class GatewayRouter:
                 "agent_id": resolved_agent_id,
                 "session_id": session_id,
                 "text": prompt,
-                "allowed_tools": allowed_tools,
+                **self._backend_options(allowed_tools=allowed_tools),
                 **channel_kwargs,
             }
             output_callback = on_output if on_output is not None else router_on_output
             if output_callback is not None:
-                backend_run_kwargs["on_output"] = output_callback
+                backend_run_kwargs.update(self._backend_options(on_output=output_callback))
             return await self._agent_backend.run(**backend_run_kwargs)
 
         command_result = await self._command_bridge.execute(
             text=inbound.text,
-            cwd=str(Path.cwd()),
+            cwd=str(self.async_push_bridge.workspace_path if command_runtime and self.async_push_bridge else Path.cwd()),
             session_id=session_id,
             prompt_executor=_execute_prompt_command,
             on_output=on_output,
@@ -694,7 +864,7 @@ class GatewayRouter:
             **channel_kwargs,
         }
         if on_output is not None:
-            backend_run_kwargs["on_output"] = on_output
+            backend_run_kwargs.update(self._backend_options(on_output=on_output))
         try:
             response_text = await self._agent_backend.run(**backend_run_kwargs)
         except Exception as exc:

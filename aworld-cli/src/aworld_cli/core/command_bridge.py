@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable
@@ -8,6 +9,7 @@ from typing import Any, Awaitable, Callable, Iterable
 from aworld.plugins.discovery import discover_plugins
 from aworld.plugins.resolution import resolve_plugin_activation
 
+from aworld_cli.commands.async_cmd import is_session_control_command
 from aworld_cli.core.command_system import CommandContext, CommandRegistry
 from aworld_cli.core.plugin_manager import PluginManager
 from aworld_cli.plugin_capabilities.commands import sync_plugin_commands
@@ -23,7 +25,12 @@ _BUILTIN_COMMAND_MODULES: tuple[tuple[str, str], ...] = (
     ("aworld_cli.commands.dispatch", "dispatch"),
     ("aworld_cli.commands.tasks", "tasks"),
     ("aworld_cli.commands.async_cmd", "async"),
+    ("aworld_cli.commands.steer_cmd", "steer"),
+    ("aworld_cli.commands.steer_cmd", "interrupt"),
     ("aworld_cli.commands.plugins_cmd", "plugins"),
+)
+_RICH_STYLE_TAG = re.compile(
+    r"\[/?(?:bold|dim|red|green|yellow|blue|magenta|cyan|white)(?: (?:red|green|cyan))?\]"
 )
 
 
@@ -49,6 +56,8 @@ class _CommandRuntimeAdapter:
         self.workspace_path = str(Path(workspace_path).expanduser().resolve())
         self.session_id = session_id
         self._base_runtime = base_runtime
+        console = getattr(base_runtime, "console", None)
+        self.headless = getattr(base_runtime, "headless", not getattr(console, "is_terminal", False))
         self._plugin_state_store = PluginStateStore(
             Path(self.workspace_path) / ".aworld" / "plugin_state"
         )
@@ -116,7 +125,9 @@ class CommandBridge:
                 text="Unknown command: /\nType /help to see available commands",
             )
 
-        command_name, _, user_args = body.partition(" ")
+        parts = body.split(maxsplit=1)
+        command_name = parts[0]
+        user_args = parts[1] if len(parts) == 2 else ""
         command = CommandRegistry.get(command_name)
         if command is None:
             return CommandBridgeResult(
@@ -190,6 +201,8 @@ class CommandBridge:
                 text_result = ""
             else:
                 text_result = result if isinstance(result, str) else str(result)
+            if effective_runtime.headless and is_session_control_command(normalized):
+                text_result = _RICH_STYLE_TAG.sub("", text_result)
             return CommandBridgeResult(
                 handled=True,
                 command_name=command_name,

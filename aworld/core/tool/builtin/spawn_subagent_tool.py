@@ -80,10 +80,7 @@ async def steer_registered_subtask(registry, record, directive, *, strategy="enq
             raise ValueError("This host has no background steering coordinator")
         handle.child_steering.enqueue_text(record.sub_session_id, directive, strategy="enqueue")
         return
-    if handle.aworld_task is None:
-        raise ValueError(f"Task '{record.sub_task_id}' has not started executing yet")
-    handle.interrupt_for_resume = True
-    handle.aworld_task.request_pause()
+    task = interrupt_registered_subtask(registry, record)
     try:
         await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -92,6 +89,18 @@ async def steer_registered_subtask(registry, record, directive, *, strategy="enq
         raise
     settled = registry.get_record(record.root_session_id, record.sub_task_id)
     resume_registered_subtask(registry, settled, directive)
+
+
+def interrupt_registered_subtask(registry, record) -> asyncio.Task:
+    handle = registry.get_handle(record.root_session_id, record.sub_task_id)
+    task = handle.asyncio_task if handle else None
+    if record.status != "running" or task is None or task.done() or handle.interrupt_for_resume:
+        raise ValueError(f"Task '{record.sub_task_id}' cannot be interrupted from status '{record.status}'")
+    if handle.aworld_task is None:
+        raise ValueError(f"Task '{record.sub_task_id}' has not started executing yet")
+    handle.interrupt_for_resume = True
+    handle.aworld_task.request_pause()
+    return task
 
 
 async def drain_background_subagents(task) -> None:
@@ -1147,14 +1156,21 @@ class SpawnSubagentTool(AsyncTool):
         disallowed = params.get("disallowedTools") or ""
         if isinstance(disallowed, str):
             disallowed = [tool.strip() for tool in disallowed.split(",") if tool.strip()]
+        context_info = getattr(context, "context_info", None) or {}
+        reply_target = context_info.get("channel_reply_target")
+        session_generation = int(
+            context_info.get("session_generation", getattr(context, "session_generation", 0)) or 0
+        )
         record = SubTaskRecord(
             sub_task_id=task_id, root_session_id=root_id, sub_session_id=scope.scope_id,
             parent_task_id=getattr(context, "task_id", None), subagent_name=name,
             directive=directive, model=params.get("model"), disallowed_tools=disallowed,
-            session_generation=getattr(context, "session_generation", 0) or 0,
+            session_generation=session_generation, reply_target=reply_target,
             checkpoint_scope_id=scope.scope_id, output_log_path=str(registry.log_path(task_id)),
         )
         policy = get_agent_async_policy(context, getattr(manager, "agent", None))
+        registry.put(record)
+        registry.bind_subtask_before_launch(record)
         self._launch_background(registry, record, manager, context, policy)
         self._last_background_scope = registry, root_id
         return self._background_response(

@@ -69,6 +69,7 @@ class SubTaskRecord:
     started_at: str | None = None
     updated_at: str = field(default_factory=_now)
     completed_at: str | None = None
+    reply_target: dict[str, Any] | None = None
 
 
 @dataclass
@@ -219,6 +220,25 @@ class SessionMailbox:
     ) -> None:
         self._settle(root_session_id, envelope_ids, lease_owner, "pending")
 
+    def supersede_generation(
+        self, root_session_id: str, *, max_generation: int,
+    ) -> list[SubTaskCompletionEnvelope]:
+        with self._transaction(root_session_id) as (stream, records):
+            superseded = []
+            changes = []
+            for envelope in records.values():
+                if envelope.session_generation > max_generation or envelope.delivery_state == "acked":
+                    continue
+                if envelope.delivery_state != "superseded":
+                    envelope = replace(
+                        envelope, delivery_state="superseded", lease_owner=None,
+                        leased_at_epoch=None, updated_at=_now(),
+                    )
+                    changes.append(envelope)
+                superseded.append(envelope)
+            self._append(stream, changes)
+            return superseded
+
     def _settle(self, root_session_id, envelope_ids, lease_owner, state):
         with self._transaction(root_session_id) as (stream, records):
             changes = []
@@ -312,6 +332,8 @@ async def reconcile_mailbox_to_memory(
 
 
 WakeupHandler = Callable[[str, list[SubTaskCompletionEnvelope]], Awaitable[Any]]
+WakeupScheduler = Callable[[Callable[[], Awaitable[None]]], Awaitable[bool]]
+StaleGenerationNotifier = Callable[[SubTaskRecord, SubTaskCompletionEnvelope], Awaitable[Any]]
 
 
 @dataclass
@@ -320,8 +342,13 @@ class _ParentSession:
     active_turn_count: int = 0
     session_generation: int = 0
     handler: WakeupHandler | None = None
+    schedule_wakeup: WakeupScheduler | None = None
     wakeup_task: asyncio.Task | None = None
     completion_count: int = 0
+    retired_through: int = -1
+    stale_notifier: StaleGenerationNotifier | None = None
+    stale_notifications: dict[str, asyncio.Task] = field(default_factory=dict)
+    pre_launch_binding: Callable[[SubTaskRecord], None] | None = None
 
 
 @dataclass
@@ -419,6 +446,9 @@ class SubTaskRegistry:
         *, max_concurrent_subtasks: int, child_steering=None, resume_runner=None,
         trigger_wakeup: bool = True,
     ) -> asyncio.Task:
+        parent = self._parents.get(record.root_session_id)
+        if parent and record.session_generation <= parent.retired_through and parent.stale_notifier is None:
+            raise ValueError("Cannot launch a subtask for a retired session generation")
         key = (record.root_session_id, record.sub_task_id)
         old_handle = self._handles.get(key)
         if old_handle and old_handle.asyncio_task and not old_handle.asyncio_task.done():
@@ -504,6 +534,65 @@ class SubTaskRegistry:
             await asyncio.gather(handle.asyncio_task, return_exceptions=True)
         return cancelled
 
+    def cancel_generation(self, root_session_id: str, *, max_generation: int) -> list[str]:
+        self.retire_generation(root_session_id, max_generation=max_generation)
+        cancelled = []
+        for record in self.list_records(root_session_id):
+            if record.session_generation > max_generation or record.status not in _ACTIVE_STATUSES:
+                continue
+            if not self.request_cancel(root_session_id, record.sub_task_id):
+                self.finish(root_session_id, record.sub_task_id, "cancelled", publish=False)
+            cancelled.append(record.sub_task_id)
+        return cancelled
+
+    def is_generation_retired(self, root_session_id: str, session_generation: int) -> bool:
+        parent = self._parents.get(root_session_id)
+        return parent is not None and session_generation <= parent.retired_through
+
+    def retire_generation(self, root_session_id: str, *, max_generation: int) -> None:
+        with self._lock:
+            parent = self._parents.setdefault(root_session_id, _ParentSession())
+            parent.retired_through = max(parent.retired_through, max_generation)
+            self._notify_stale_completions(root_session_id, parent)
+
+    def register_stale_generation_notifier(
+        self, root_session_id: str, handler: StaleGenerationNotifier | None,
+    ) -> None:
+        with self._lock:
+            parent = self._parents.setdefault(root_session_id, _ParentSession())
+            parent.stale_notifier = handler
+
+    def _notify_stale_completions(self, root_session_id: str, parent: _ParentSession) -> None:
+        for envelope in self.mailbox.supersede_generation(
+            root_session_id, max_generation=parent.retired_through,
+        ):
+            if parent.stale_notifier is None or envelope.envelope_id in parent.stale_notifications:
+                continue
+            record = self.get_record(root_session_id, envelope.sub_task_id)
+            if record is not None:
+                task = asyncio.create_task(self._notify_stale(parent.stale_notifier, record, envelope))
+                parent.stale_notifications[envelope.envelope_id] = task
+                task.add_done_callback(
+                    lambda _, envelope_id=envelope.envelope_id: parent.stale_notifications.pop(envelope_id, None)
+                )
+
+    @staticmethod
+    async def _notify_stale(handler, record, envelope) -> None:
+        try:
+            await handler(record, envelope)
+        except Exception as exc:
+            logger.warning(f"Stale subtask notification failed for {envelope.envelope_id}: {exc}")
+
+    def register_pre_launch_binding(
+        self, root_session_id: str, handler: Callable[[SubTaskRecord], None],
+    ) -> None:
+        self._parents.setdefault(root_session_id, _ParentSession()).pre_launch_binding = handler
+
+    def bind_subtask_before_launch(self, record: SubTaskRecord) -> None:
+        parent = self._parents.get(record.root_session_id)
+        if parent is not None and parent.pre_launch_binding is not None:
+            parent.pre_launch_binding(record)
+
     def finish(
         self, root_session_id: str, sub_task_id: str, status: SubTaskStatus,
         *, trigger_wakeup: bool = True, publish: bool = True, **changes,
@@ -517,7 +606,9 @@ class SubTaskRegistry:
                 self._enqueue_completion(record)
                 parent = self._parents.setdefault(root_session_id, _ParentSession())
                 parent.completion_count += 1
-                if trigger_wakeup:
+                if record.session_generation <= parent.retired_through:
+                    self._notify_stale_completions(root_session_id, parent)
+                elif trigger_wakeup:
                     self._schedule_wakeup_if_needed(root_session_id)
             return record
 
@@ -564,17 +655,19 @@ class SubTaskRegistry:
 
     def register_wakeup_handler(
         self, root_session_id: str, handler: WakeupHandler | None, *,
-        enabled: bool = True, session_generation: int = 0,
+        enabled: bool = True, session_generation: int = 0, schedule: WakeupScheduler | None = None,
     ) -> None:
         with self._lock:
             parent = self._parents.setdefault(root_session_id, _ParentSession())
             parent.handler = handler if enabled else None
+            parent.schedule_wakeup = schedule
             parent.session_generation = session_generation
 
     def _schedule_wakeup_if_needed(self, root_session_id: str) -> None:
         parent = self._parents[root_session_id]
         if (
-            parent.handler is None or parent.active_turn_count
+            parent.handler is None or parent.session_generation <= parent.retired_through
+            or (parent.active_turn_count and parent.schedule_wakeup is None)
             or (parent.wakeup_task is not None and not parent.wakeup_task.done())
             or not self.mailbox.list_deliverable(
                 root_session_id, session_generation=parent.session_generation,
@@ -582,17 +675,35 @@ class SubTaskRegistry:
         ):
             return
         parent.wakeup_task = asyncio.create_task(
-            self._run_wakeup(root_session_id, parent), name=f"subtask-wakeup:{root_session_id}",
+            self._dispatch_wakeup(root_session_id, parent), name=f"subtask-wakeup:{root_session_id}",
         )
+
+    async def _dispatch_wakeup(self, root_session_id: str, parent: _ParentSession) -> None:
+        if parent.schedule_wakeup is None:
+            await asyncio.sleep(0.02)
+            await self._run_wakeup(root_session_id, parent)
+            return
+        finished = asyncio.Event()
+
+        async def run() -> None:
+            try:
+                await self._run_wakeup(root_session_id, parent)
+            finally:
+                finished.set()
+
+        await parent.schedule_wakeup(run)
+        await finished.wait()
 
     async def _run_wakeup(self, root_session_id: str, parent: _ParentSession) -> None:
         retry_if_new = False
         try:
-            await asyncio.sleep(0.02)
             async with parent.turn_lock:
                 with self._lock:
                     handler = parent.handler
-                    if handler is None or parent.active_turn_count:
+                    if (
+                        handler is None or parent.active_turn_count
+                        or parent.session_generation <= parent.retired_through
+                    ):
                         return
                     generation = parent.session_generation
                     completion_count = parent.completion_count

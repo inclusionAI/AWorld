@@ -3,18 +3,16 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from aworld.core.context.session_resume import atomic_write_json
+
 
 class ContextTokenStore:
     def __init__(self, root: Path) -> None:
         self._root = root
-        self._cache: dict[str, str] = {}
+        self._cache: dict[str, dict[str, str]] = {}
 
     def _path(self, account_id: str) -> Path:
         return self._root / f"{account_id}.context-tokens.json"
-
-    @staticmethod
-    def _key(account_id: str, peer_id: str) -> str:
-        return f"{account_id}:{peer_id}"
 
     def restore(self, account_id: str) -> None:
         path = self._path(account_id)
@@ -26,31 +24,32 @@ class ContextTokenStore:
             return
         if not isinstance(payload, dict):
             return
-        for peer_id, token in payload.items():
-            if isinstance(token, str) and token:
-                self._cache[self._key(account_id, str(peer_id))] = token
+        self._cache[account_id] = {
+            peer_id: token for peer_id, token in payload.items() if isinstance(token, str) and token
+        }
 
-    def get(self, account_id: str, peer_id: str) -> str | None:
-        return self._cache.get(self._key(account_id, peer_id))
+    def get(self, account_id: str, peer_id: str, *, conversation_type: str | None = None) -> str | None:
+        tokens = self._cache.get(account_id, {})
+        if conversation_type is not None:
+            scoped = tokens.get(f"{conversation_type}:{peer_id}")
+            if scoped is not None:
+                return scoped
+            if any(f"{scope}:{peer_id}" in tokens for scope in ("dm", "group")):
+                return None
+        return tokens.get(peer_id)
 
-    def set(self, account_id: str, peer_id: str, token: str) -> None:
-        self._cache[self._key(account_id, peer_id)] = token
-        self._persist(account_id)
+    def set(self, account_id: str, peer_id: str, token: str, *, conversation_type: str | None = None) -> None:
+        tokens = {**self._cache.get(account_id, {}), peer_id: token}
+        if conversation_type is not None:
+            tokens[f"{conversation_type}:{peer_id}"] = token
+        self._persist(account_id, tokens)
 
     def delete(self, account_id: str, peer_id: str) -> None:
-        removed = self._cache.pop(self._key(account_id, peer_id), None)
-        if removed is not None:
-            self._persist(account_id)
+        current = self._cache.get(account_id, {})
+        keys = {peer_id, f"dm:{peer_id}", f"group:{peer_id}"}
+        if keys.intersection(current):
+            self._persist(account_id, {key: value for key, value in current.items() if key not in keys})
 
-    def _persist(self, account_id: str) -> None:
-        self._root.mkdir(parents=True, exist_ok=True)
-        prefix = f"{account_id}:"
-        payload = {
-            key[len(prefix) :]: value
-            for key, value in self._cache.items()
-            if key.startswith(prefix)
-        }
-        self._path(account_id).write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True),
-            encoding="utf-8",
-        )
+    def _persist(self, account_id: str, tokens: dict[str, str]) -> None:
+        atomic_write_json(self._path(account_id), tokens)
+        self._cache[account_id] = tokens

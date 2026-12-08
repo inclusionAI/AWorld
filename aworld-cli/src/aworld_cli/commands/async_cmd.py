@@ -5,6 +5,8 @@ from aworld.core.async_policy import ASYNC_MODES, resolve_effective_async_policy
 from ..core.command_system import Command, CommandContext, register_command
 from ..core.session_store import CliSessionStore
 
+SESSION_CONTROL_COMMANDS = frozenset({"/async", "/tasks", "/steer", "/interrupt"})
+
 
 def register_async_options(parser) -> None:
     options = parser.add_mutually_exclusive_group()
@@ -25,6 +27,8 @@ def cancel_background_subagent_command(context: CommandContext) -> str | None:
     args = context.user_args.split()
     if not args or args[0] != "cancel" or not context.session_id or context.background_task_manager:
         return None
+    if getattr(context.runtime, "background_task_manager", None) is not None:
+        return None
     task_ids = [item for item in args[1:] if item not in {"--yes", "-y"}]
     if len(task_ids) != 1:
         return None
@@ -42,6 +46,11 @@ def cancel_background_subagent_command(context: CommandContext) -> str | None:
 def is_async_session_command(text: str) -> bool:
     parts = text.split()
     return bool(parts and parts[0] == "/async")
+
+
+def is_session_control_command(text: str) -> bool:
+    parts = text.split(maxsplit=1)
+    return bool(parts and parts[0] in SESSION_CONTROL_COMMANDS)
 
 
 @register_command
@@ -77,7 +86,9 @@ class AsyncCommand(Command):
             return "No active session."
 
         owner = context.executor or context.runtime
-        store = getattr(owner, "_async_session_store", None) or CliSessionStore()
+        store = getattr(owner, "_async_session_store", None) or CliSessionStore(
+            root=context.cwd if getattr(context.runtime, "headless", False) else None,
+        )
         if mode != "status":
             store.set_async_mode(
                 session_id, mode, cwd=context.cwd,
