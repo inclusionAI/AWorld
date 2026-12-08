@@ -1,0 +1,124 @@
+aworld_gateway/channels/wechat/context_token_store.py
+  s_ffffccf006c6e6::t_e05e3c4675ffff 6-7,12,27-29,31-45,48-55
+aworld_gateway/async_push/outbox.py
+  s_ffffccf006c6e6::t_405be092055e21 1-63,65-196
+  s_ffffccf006c6e6::t_0cbe5da80805a8 64
+aworld_gateway/channels/wechat/connector.py
+  s_ffffccf006c6e6::t_dc6597b64b817f 6,17-19,45,49,76,425-426,436,479-483,488-499,511-516,546-574,707,710-713,717-739,746,748-749,810,859-866,870-872,874-878,921-922,929,947-952,968,1193-1222,1225-1226,1240-1245,1406
+  s_ffffccf006c6e6::t_f4afe7670c1291 51,1349-1353
+aworld-cli/src/aworld_cli/core/command_bridge.py
+  s_ffffccf006c6e6::t_ed66f65f0b04ba 28-29
+  s_ffffccf006c6e6::t_569f7f4fbd1537 4,12,32-34,59-60,128-130,204-205
+aworld-cli/src/aworld_cli/commands/tasks.py
+  s_ffffccf006c6e6::t_f36d8f591591b0 78,81,87-91,96,98-99,109,112-115,230,308-310,404,412-413,415-417
+  s_ffffccf006c6e6::t_6c357f814346bd 26-34
+tests/gateway/test_wechat_connector.py
+  s_ffffccf006c6e6::t_4698a948c8e1d8 287,414,457-458
+aworld_gateway/async_push/types.py
+  s_ffffccf006c6e6::t_bad456c9b9a198 1-49
+aworld_gateway/channels/wechat/session_state_store.py
+  s_ffffccf006c6e6::t_b52ac3fde51094 1-72
+aworld_gateway/session_scheduler.py
+  s_ffffccf006c6e6::t_ef641e5430a839 1-19,21-59,67-96,100,102-122,124,126-136
+  s_ffffccf006c6e6::t_4f4a1447882d4e 20,97-99
+  s_ffffccf006c6e6::t_724ae0d7d86e25 60-66,101,123,125
+aworld_gateway/config/models.py
+  s_ffffccf006c6e6::t_db2944901dbdc8 49
+tests/gateway/test_wechat_async_integration.py
+  s_ffffccf006c6e6::t_cd19c8aeb72223 34,148-182
+  s_ffffccf006c6e6::t_b8f73980107e0e 548-550
+  s_ffffccf006c6e6::t_6f91ef8b800687 1-5,7-15,17-33,35-147,183-469,472,474-485,492,497-498,504-512,514,516-526,529-535,541-542,544-547
+  s_ffffccf006c6e6::t_a2c72d93704eca 6,16,470-471,473,486-491,493-496,499-503,513,515,527-528,536-540,543
+aworld/core/async_subtask.py
+  s_ffffccf006c6e6::t_9b4e8093dc5d46 72,223-241,335-336,345,348-351,449-451,537-595,609-611,658,663,669-670,678,681-682,684-696,703-706
+  s_ffffccf006c6e6::t_ac96c5924c632b 683
+aworld-cli/src/aworld_cli/commands/steer_cmd.py
+  s_ffffccf006c6e6::t_e1ab11fecd7e8d 1-80
+aworld/core/tool/builtin/spawn_subagent_tool.py
+  s_ffffccf006c6e6::t_e44a4678e09870 1159-1163,1168,1172-1173
+  s_ffffccf006c6e6::t_a2a7aee82be4c8 83,94-103
+  s_ffffccf006c6e6::t_4be822985c1955 104-105
+aworld_gateway/router.py
+  s_ffffccf006c6e6::t_59bbdce39d2d7a 79-81,839
+  s_ffffccf006c6e6::t_1879445c4ebb48 26,125-129,160-175,181-184,310-354,397-406,417,790-791,805-806,809-810,812-817
+  s_ffffccf006c6e6::t_573dda5ed93884 176,728,733-742,754,778-779,792-802,829,834,867
+  s_ffffccf006c6e6::t_976072f508cd56 5,19,23,61-62,77-78,83,86-89,108-109,112-124,130-143,145,147-149,151-153,155-158,177-180,185-237,239-245,248-250,252-277,375
+  s_ffffccf006c6e6::t_6e872dc4e64dda 355
+aworld-cli/src/aworld_cli/commands/__init__.py
+  s_ffffccf006c6e6::t_05b77a9f8b9dd9 38,53
+aworld_gateway/async_push/__init__.py
+  s_ffffccf006c6e6::t_5660b3c581d793 1-11
+aworld_gateway/async_push/bridge.py
+  s_ffffccf006c6e6::t_55313833c6b863 1-69
+aworld-cli/src/aworld_cli/commands/async_cmd.py
+  s_ffffccf006c6e6::t_b8627346999324 89-91
+  s_ffffccf006c6e6::t_4c9ba36a5b5d6a 8-9,30-31,51-53
+  s_ffffccf006c6e6::t_4ac7da8113ef3c 54-55
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "2b1a298e645b8f94eb00d41ea641de1ce9c44b13",
+  "prompts": {},
+  "sessions": {
+    "s_ffffccf006c6e6": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a253dc-0654-71e1-8321-f9acfb53b54e",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "wuman.wyf <wuman.wyf@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_03204b92df0ce1": 1,
+    "t_05b77a9f8b9dd9": 2,
+    "t_06b92b33b102a7": 2,
+    "t_0cbe5da80805a8": 2,
+    "t_10552796632bfd": 2,
+    "t_160a290a662afc": 2,
+    "t_1879445c4ebb48": 2,
+    "t_1c8a4e63e1f415": 2,
+    "t_26b34447ea7401": 2,
+    "t_2b6828e83f165b": 2,
+    "t_405be092055e21": 1,
+    "t_42349449d25799": 1,
+    "t_4698a948c8e1d8": 2,
+    "t_4c9ba36a5b5d6a": 2,
+    "t_4f32a9af645b14": 1,
+    "t_4f4a1447882d4e": 2,
+    "t_55313833c6b863": 1,
+    "t_5660b3c581d793": 1,
+    "t_569f7f4fbd1537": 2,
+    "t_573dda5ed93884": 1,
+    "t_59bbdce39d2d7a": 2,
+    "t_6c357f814346bd": 2,
+    "t_6f91ef8b800687": 2,
+    "t_724ae0d7d86e25": 2,
+    "t_73e852a367cfda": 2,
+    "t_740aa482967d31": 2,
+    "t_74ead82e915d9e": 1,
+    "t_964d9b8792ae2c": 1,
+    "t_976072f508cd56": 1,
+    "t_9b4e8093dc5d46": 1,
+    "t_a2a7aee82be4c8": 2,
+    "t_a2c72d93704eca": 2,
+    "t_ac96c5924c632b": 1,
+    "t_b52ac3fde51094": 2,
+    "t_b8627346999324": 2,
+    "t_b8f73980107e0e": 2,
+    "t_bad456c9b9a198": 1,
+    "t_cd19c8aeb72223": 2,
+    "t_cf340761ccbfb4": 2,
+    "t_db2944901dbdc8": 2,
+    "t_dc6597b64b817f": 2,
+    "t_e05e3c4675ffff": 2,
+    "t_e1ab11fecd7e8d": 2,
+    "t_e44a4678e09870": 1,
+    "t_ed66f65f0b04ba": 2,
+    "t_ef641e5430a839": 1,
+    "t_f2930c3ebd63ad": 2,
+    "t_f36d8f591591b0": 2,
+    "t_f4afe7670c1291": 2
+  }
+}
