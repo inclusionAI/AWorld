@@ -21,10 +21,63 @@ import time
 import traceback
 import uuid
 from typing import List, Dict, Any, Tuple, Optional
+from aworld.core.agent.subagent_manager import SubagentManager
+from aworld.core.async_policy import (
+    ASYNC_SUBAGENT_ACTIONS,
+    ASYNC_SUBAGENT_TOOL_NAMES,
+    async_action_disabled_observation,
+    check_async_action_execution_allowed,
+    get_agent_async_policy,
+    get_async_action_agent,
+    get_effective_async_policy,
+)
 from aworld.core.tool.base import AsyncTool, ToolFactory
 from aworld.core.tool.action import ToolAction
 from aworld.core.common import Observation, ActionModel, ToolActionInfo, ParamInfo, ActionResult
 from aworld.logs.util import logger
+
+
+def _session_background_tasks(session_id: str) -> dict:
+    # An asyncio task can only be awaited or cancelled on its owning loop.
+    loop = asyncio.get_running_loop()
+    sessions = getattr(loop, "_aworld_subagent_tasks", None)
+    if sessions is None:
+        sessions = loop._aworld_subagent_tasks = {}
+    return sessions.setdefault(session_id, {})
+
+
+def cancel_session_background_subagent(session_id: str, task_id: str) -> bool | None:
+    """Return None when the task belongs to a different task system."""
+    info = _session_background_tasks(session_id).get(task_id)
+    if info is None:
+        return None
+    if info["task"].done():
+        return False
+    info["task"].cancel()
+    info.update(status="cancelled", error="Task cancelled by user")
+    return True
+
+
+async def drain_background_subagents(task) -> None:
+    """Wait for tasks from this one-shot run, including nested dispatches."""
+    policy = get_effective_async_policy(task.context)
+    if policy is None or not policy.drain_before_exit:
+        return
+    active = getattr(task, "_active_background_subagents", None)
+    if not active:
+        return
+    deadline = asyncio.get_running_loop().time() + policy.background_timeout_seconds
+    while pending := {child for child in active if not child.done()}:
+        remaining = max(0, deadline - asyncio.get_running_loop().time())
+        task_remaining = task.remaining_seconds()
+        if task_remaining is not None:
+            remaining = min(remaining, task_remaining)
+        _, expired = await asyncio.wait(pending, timeout=remaining)
+        if expired:
+            for child in expired:
+                child.cancel()
+            await asyncio.gather(*expired, return_exceptions=True)
+            raise TimeoutError("Timed out while draining background subagents")
 
 
 class SpawnSubagentAction(ToolAction):
@@ -329,10 +382,6 @@ class SpawnSubagentTool(AsyncTool):
 
         For spawn_subagent, there's no persistent state to reset.
         """
-        if self.subagent_manager is None:
-            bound_manager = self._get_subagent_manager(context=getattr(self, 'context', None))
-            if bound_manager is not None:
-                self.subagent_manager = bound_manager
         return (Observation(content="SpawnSubagentTool ready"), {})
 
     async def do_step(
@@ -365,6 +414,17 @@ class SpawnSubagentTool(AsyncTool):
         # Extract action_name to route to appropriate handler
         action_model = action[0]
         action_name = action_model.action_name if hasattr(action_model, 'action_name') else 'spawn'
+        if action_name in ASYNC_SUBAGENT_ACTIONS:
+            context = self._resolve_context(kwargs)
+            agent = self._get_calling_agent(action_model, context)
+            tool_name = getattr(action_model, "tool_name", None)
+            if tool_name not in ASYNC_SUBAGENT_TOOL_NAMES:
+                tool_name = "async_spawn_subagent"
+            if not check_async_action_execution_allowed(
+                tool_name, action_name, context=context, agent=agent
+            ):
+                observation = async_action_disabled_observation(action_model)
+                return observation, 0.0, False, False, observation.info
 
         logger.debug(f"spawn_subagent: Routing to action '{action_name}'")
 
@@ -824,7 +884,15 @@ class SpawnSubagentTool(AsyncTool):
         message = kwargs.get('message')
         if message is not None and getattr(message, 'context', None) is not None:
             return message.context
+        if kwargs.get('context') is not None:
+            return kwargs['context']
         return getattr(self, 'context', None)
+
+    def _background_registry(self, context) -> Dict[str, Dict[str, Any]]:
+        session_id = getattr(context, "session_id", None)
+        if isinstance(session_id, str) and session_id:
+            return _session_background_tasks(session_id)
+        return self._background_tasks
 
     @staticmethod
     def _get_agent_info_value(agent_info: Any, key: str) -> Any:
@@ -835,56 +903,26 @@ class SpawnSubagentTool(AsyncTool):
             return agent_info.get(key)
         return getattr(agent_info, key, None)
 
+    def _get_calling_agent(self, action_model, context):
+        if self.subagent_manager is not None:
+            return getattr(self.subagent_manager, "agent", None)
+        agent_name = getattr(action_model, "agent_name", None)
+        agent_info = getattr(context, "agent_info", None)
+        current_id = self._get_agent_info_value(agent_info, "current_agent_id")
+        agent = get_async_action_agent(context, agent_name or current_id)
+        if agent is not None:
+            return agent
+        from aworld.core.agent.base import BaseAgent
+
+        return BaseAgent._get_current_agent()
+
     def _get_subagent_manager(self, action_model: Optional[ActionModel] = None, context=None):
-        """
-        Get SubagentManager from current agent context.
-
-        Returns:
-            SubagentManager instance or None
-        """
-        subagent_manager = self.subagent_manager
-
-        if subagent_manager is None:
-            # Retrieve from current agent context
-            from aworld.core.agent.base import BaseAgent
-            current_agent = BaseAgent._get_current_agent()
-
-            if current_agent and hasattr(current_agent, 'subagent_manager') and current_agent.subagent_manager:
-                subagent_manager = current_agent.subagent_manager
-
-        if subagent_manager is None and context is not None:
-            try:
-                swarm = context.swarm
-            except Exception:
-                swarm = None
-
-            if swarm and getattr(swarm, 'agents', None):
-                candidate_agent_ids = []
-                if action_model and getattr(action_model, 'agent_name', None):
-                    candidate_agent_ids.append(action_model.agent_name)
-                agent_info = getattr(context, 'agent_info', None)
-                current_agent_id = self._get_agent_info_value(agent_info, 'current_agent_id')
-                if current_agent_id:
-                    candidate_agent_ids.append(current_agent_id)
-
-                seen = set()
-                for agent_id in candidate_agent_ids:
-                    if not agent_id or agent_id in seen:
-                        continue
-                    seen.add(agent_id)
-                    agent = swarm.agents.get(agent_id)
-                    if agent and getattr(agent, 'subagent_manager', None):
-                        subagent_manager = agent.subagent_manager
-                        break
-
-        if subagent_manager is None:
-            logger.error(
-                "spawn_subagent: No SubagentManager available "
-                "(agent context missing, current agent not set, or subagent not enabled)"
-            )
-            return None
-
-        return subagent_manager
+        if self.subagent_manager is not None:
+            return self.subagent_manager
+        agent = self._get_calling_agent(action_model, context)
+        if callable(getattr(type(agent), "get_subagent_manager", None)):
+            return agent.get_subagent_manager(context)
+        return getattr(agent, "subagent_manager", None)
 
     def _error_response(
         self,
@@ -960,17 +998,7 @@ class SpawnSubagentTool(AsyncTool):
             logger.error(error_msg)
             return self._error_response(error_msg, {'error': 'Missing directive parameter'})
 
-        # Generate unique task_id
-        if custom_task_id:
-            task_id = custom_task_id
-            # Check for duplicates
-            async with self._bg_lock:
-                if task_id in self._background_tasks:
-                    error_msg = f"spawn_background: Task ID '{task_id}' already exists"
-                    logger.error(error_msg)
-                    return self._error_response(error_msg, {'error': 'Duplicate task_id'})
-        else:
-            task_id = f"bg_{name}_{uuid.uuid4().hex[:8]}"
+        task_id = custom_task_id or f"bg_{name}_{uuid.uuid4().hex[:8]}"
 
         # Parse disallowedTools
         disallowed_tools = []
@@ -1001,21 +1029,30 @@ class SpawnSubagentTool(AsyncTool):
             logger.error(error_msg)
             return self._error_response(error_msg, {'error': 'No SubagentManager'})
 
-        # Create background task (DO NOT await)
-        bg_task = asyncio.create_task(
-            self._execute_background_task(
-                task_id=task_id,
-                subagent_manager=subagent_manager,
-                name=name,
-                directive=directive,
-                spawn_kwargs=spawn_kwargs
+        if isinstance(subagent_manager, SubagentManager):
+            swarm = getattr(parent_context, "swarm", None)
+            if swarm is None:
+                caller_task = getattr(parent_context, "_task", None)
+                swarm = getattr(caller_task, "_async_action_swarm", None)
+            if swarm is not None:
+                await subagent_manager.register_team_members(swarm)
+            await subagent_manager.ensure_candidates_discovered()
+        has_candidates = getattr(subagent_manager, "has_available_subagents", None)
+        if callable(has_candidates) and has_candidates() is False:
+            return self._error_response(
+                "spawn_background: No subagents available for delegation",
+                {"error": "no_available_subagents", "action": "spawn_background"},
             )
-        )
 
-        # Register task in registry
+        registry = self._background_registry(parent_context)
+        policy = get_agent_async_policy(parent_context, getattr(subagent_manager, "agent", None))
         async with self._bg_lock:
-            self._background_tasks[task_id] = {
-                'task': bg_task,
+            if task_id in registry:
+                return self._error_response(
+                    f"spawn_background: Task ID '{task_id}' already exists",
+                    {'error': 'Duplicate task_id'},
+                )
+            task_info = registry[task_id] = {
                 'name': name,
                 'directive': directive,
                 'start_time': time.time(),
@@ -1023,6 +1060,32 @@ class SpawnSubagentTool(AsyncTool):
                 'result': None,
                 'error': None
             }
+            bg_task = task_info['task'] = asyncio.create_task(
+                self._execute_background_task(
+                    task_id=task_id,
+                    task_info=task_info,
+                    subagent_manager=subagent_manager,
+                    name=name,
+                    directive=directive,
+                    spawn_kwargs=spawn_kwargs,
+                    timeout=policy.background_timeout_seconds,
+                )
+            )
+            bg_task.add_done_callback(
+                lambda completed: task_info.update(status="cancelled")
+                if completed.cancelled() and task_info["status"] == "running"
+                else None
+            )
+            if policy.drain_before_exit:
+                owner = getattr(parent_context, "_task", None)
+                while owner is not None and owner.parent_task is not None:
+                    owner = owner.parent_task
+                if owner is not None:
+                    active = getattr(owner, "_active_background_subagents", None)
+                    if active is None:
+                        active = owner._active_background_subagents = set()
+                    active.add(bg_task)
+                    bg_task.add_done_callback(active.discard)
 
         logger.info(
             f"spawn_background: Started '{name}' as task '{task_id}' "
@@ -1046,10 +1109,12 @@ class SpawnSubagentTool(AsyncTool):
     async def _execute_background_task(
         self,
         task_id: str,
+        task_info: dict,
         subagent_manager,
         name: str,
         directive: str,
-        spawn_kwargs: Dict[str, Any]
+        spawn_kwargs: Dict[str, Any],
+        timeout: int,
     ):
         """
         Execute background task and update registry when complete.
@@ -1068,40 +1133,39 @@ class SpawnSubagentTool(AsyncTool):
             logger.debug(f"spawn_background: Task '{task_id}' executing...")
 
             # Execute subagent (this is where the actual work happens)
-            result = await subagent_manager.spawn(
-                name=name,
-                directive=directive,
-                task_type='background',
-                **spawn_kwargs
+            result = await asyncio.wait_for(
+                subagent_manager.spawn(
+                    name=name,
+                    directive=directive,
+                    task_type='background',
+                    **spawn_kwargs,
+                ),
+                timeout=timeout,
             )
 
-            # Update registry: mark as completed
-            async with self._bg_lock:
-                if task_id in self._background_tasks:
-                    task_info = self._background_tasks[task_id]
-                    task_info['status'] = 'completed'
-                    task_info['result'] = str(result)
-                    elapsed = time.time() - task_info['start_time']
+            task_info.update(status='completed', result=str(result))
+            elapsed = time.time() - task_info['start_time']
 
             # Sync status to Context's sub_task_list
-            self._sync_status_to_context(task_id, 'completed', str(result))
+            self._sync_status_to_context(task_id, 'completed', str(result), context=spawn_kwargs.get('context'))
 
             logger.info(
                 f"spawn_background: Task '{task_id}' completed in {elapsed:.2f}s, "
                 f"result length: {len(str(result))}"
             )
 
+        except asyncio.CancelledError:
+            error = task_info['error'] or 'Task cancelled'
+            task_info.update(status='cancelled', error=error)
+            self._sync_status_to_context(task_id, 'cancelled', error=error, context=spawn_kwargs.get('context'))
+            raise
         except Exception as e:
-            # Update registry: mark as error
-            async with self._bg_lock:
-                if task_id in self._background_tasks:
-                    task_info = self._background_tasks[task_id]
-                    task_info['status'] = 'error'
-                    task_info['error'] = str(e)
-                    elapsed = time.time() - task_info['start_time']
+            error = str(e) or type(e).__name__
+            task_info.update(status='error', error=error)
+            elapsed = time.time() - task_info['start_time']
 
             # Sync status to Context's sub_task_list
-            self._sync_status_to_context(task_id, 'error', None, error=str(e))
+            self._sync_status_to_context(task_id, 'error', error=error, context=spawn_kwargs.get('context'))
 
             logger.error(
                 f"spawn_background: Task '{task_id}' failed after {elapsed:.2f}s: {e}"
@@ -1124,6 +1188,8 @@ class SpawnSubagentTool(AsyncTool):
         """
         params = action_model.params if hasattr(action_model, 'params') else {}
         task_id = params.get('task_id')
+        context = self._resolve_context(kwargs)
+        registry = self._background_registry(context)
         include_result = params.get('include_result', True)
 
         if not task_id:
@@ -1134,7 +1200,7 @@ class SpawnSubagentTool(AsyncTool):
         async with self._bg_lock:
             # Handle 'all' - check all tasks
             if task_id == 'all':
-                if not self._background_tasks:
+                if not registry:
                     return (
                         Observation(content="No background tasks"),
                         1.0,
@@ -1145,7 +1211,7 @@ class SpawnSubagentTool(AsyncTool):
 
                 # Build summary of all tasks
                 summary = "## All Background Tasks\n\n"
-                for tid, info in self._background_tasks.items():
+                for tid, info in registry.items():
                     status = info['status']
                     name = info['name']
                     elapsed = time.time() - info['start_time']
@@ -1166,21 +1232,21 @@ class SpawnSubagentTool(AsyncTool):
                     {
                         'action': 'check_task',
                         'task_id': 'all',
-                        'total_tasks': len(self._background_tasks)
+                        'total_tasks': len(registry)
                     }
                 )
 
             # Check specific task
-            if task_id not in self._background_tasks:
+            if task_id not in registry:
                 error_msg = f"check_task: Task '{task_id}' not found"
-                available = ', '.join(self._background_tasks.keys())
+                available = ', '.join(registry.keys())
                 logger.error(f"{error_msg}. Available: {available}")
                 return self._error_response(
                     error_msg,
-                    {'error': 'Task not found', 'available_tasks': list(self._background_tasks.keys())}
+                    {'error': 'Task not found', 'available_tasks': list(registry.keys())}
                 )
 
-            task_info = self._background_tasks[task_id]
+            task_info = registry[task_id]
             status = task_info['status']
             name = task_info['name']
             elapsed = time.time() - task_info['start_time']
@@ -1230,6 +1296,7 @@ class SpawnSubagentTool(AsyncTool):
         """
         params = action_model.params if hasattr(action_model, 'params') else {}
         task_ids_str = params.get('task_ids')
+        registry = self._background_registry(self._resolve_context(kwargs))
         timeout = params.get('timeout', 300)
 
         if not task_ids_str:
@@ -1240,10 +1307,10 @@ class SpawnSubagentTool(AsyncTool):
         # Parse task_ids
         if task_ids_str == 'all':
             async with self._bg_lock:
-                task_ids = list(self._background_tasks.keys())
+                task_ids = list(registry.keys())
         elif task_ids_str == 'any':
             async with self._bg_lock:
-                task_ids = list(self._background_tasks.keys())
+                task_ids = list(registry.keys())
             wait_mode = 'any'
         else:
             task_ids = [tid.strip() for tid in task_ids_str.split(',') if tid.strip()]
@@ -1256,7 +1323,7 @@ class SpawnSubagentTool(AsyncTool):
 
         # Validate all task_ids exist
         async with self._bg_lock:
-            missing_tasks = [tid for tid in task_ids if tid not in self._background_tasks]
+            missing_tasks = [tid for tid in task_ids if tid not in registry]
             if missing_tasks:
                 error_msg = f"wait_task: Tasks not found: {', '.join(missing_tasks)}"
                 logger.error(error_msg)
@@ -1265,7 +1332,7 @@ class SpawnSubagentTool(AsyncTool):
             # Get asyncio tasks to wait for
             tasks_to_wait = []
             for tid in task_ids:
-                task_info = self._background_tasks[tid]
+                task_info = registry[tid]
                 if task_info['status'] == 'running':
                     tasks_to_wait.append(task_info['task'])
 
@@ -1311,7 +1378,7 @@ class SpawnSubagentTool(AsyncTool):
             response += "\n\n**Task Results:**\n"
             async with self._bg_lock:
                 for tid in task_ids:
-                    task_info = self._background_tasks[tid]
+                    task_info = registry[tid]
                     status = task_info['status']
                     response += f"- {tid}: {status}\n"
 
@@ -1358,6 +1425,8 @@ class SpawnSubagentTool(AsyncTool):
         """
         params = action_model.params if hasattr(action_model, 'params') else {}
         task_id = params.get('task_id')
+        context = self._resolve_context(kwargs)
+        registry = self._background_registry(context)
 
         if not task_id:
             error_msg = "cancel_task: 'task_id' parameter is required"
@@ -1367,7 +1436,7 @@ class SpawnSubagentTool(AsyncTool):
         async with self._bg_lock:
             # Handle 'all' - cancel all tasks
             if task_id == 'all':
-                if not self._background_tasks:
+                if not registry:
                     return (
                         Observation(content="No background tasks to cancel"),
                         1.0,
@@ -1378,7 +1447,7 @@ class SpawnSubagentTool(AsyncTool):
 
                 # Cancel all running tasks
                 cancelled_count = 0
-                for tid, task_info in self._background_tasks.items():
+                for tid, task_info in registry.items():
                     if task_info['status'] == 'running':
                         task_info['task'].cancel()
                         task_info['status'] = 'cancelled'
@@ -1386,7 +1455,7 @@ class SpawnSubagentTool(AsyncTool):
                         cancelled_count += 1
 
                         # Sync status to Context
-                        self._sync_status_to_context(tid, 'cancelled', error='Task cancelled by user')
+                        self._sync_status_to_context(tid, 'cancelled', error='Task cancelled by user', context=context)
 
                 logger.info(f"cancel_task: Cancelled {cancelled_count} background tasks")
 
@@ -1399,16 +1468,16 @@ class SpawnSubagentTool(AsyncTool):
                 )
 
             # Cancel specific task
-            if task_id not in self._background_tasks:
+            if task_id not in registry:
                 error_msg = f"cancel_task: Task '{task_id}' not found"
-                available = ', '.join(self._background_tasks.keys())
+                available = ', '.join(registry.keys())
                 logger.error(f"{error_msg}. Available: {available}")
                 return self._error_response(
                     error_msg,
-                    {'error': 'Task not found', 'available_tasks': list(self._background_tasks.keys())}
+                    {'error': 'Task not found', 'available_tasks': list(registry.keys())}
                 )
 
-            task_info = self._background_tasks[task_id]
+            task_info = registry[task_id]
             status = task_info['status']
 
             if status != 'running':
@@ -1426,7 +1495,7 @@ class SpawnSubagentTool(AsyncTool):
             task_info['error'] = 'Task cancelled by user'
 
             # Sync status to Context
-            self._sync_status_to_context(task_id, 'cancelled', error='Task cancelled by user')
+            self._sync_status_to_context(task_id, 'cancelled', error='Task cancelled by user', context=context)
 
             logger.info(f"cancel_task: Cancelled task '{task_id}'")
 
@@ -1443,7 +1512,8 @@ class SpawnSubagentTool(AsyncTool):
         task_id: str,
         status: str,
         result: Optional[str] = None,
-        error: Optional[str] = None
+        error: Optional[str] = None,
+        context=None,
     ):
         """
         Synchronize background task status to Context's sub_task_list.
@@ -1463,7 +1533,7 @@ class SpawnSubagentTool(AsyncTool):
         try:
             # Get current context
             from aworld.core.agent.base import BaseAgent
-            current_context = BaseAgent._get_current_context()
+            current_context = context if context is not None else BaseAgent._get_current_context()
 
             if not current_context:
                 logger.warning(

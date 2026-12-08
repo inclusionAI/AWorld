@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from aworld_cli.commands.async_cmd import cli_async_mode, register_async_options
 
 from aworld_cli.runtime_bootstrap import RuntimeBootstrapError, bootstrap_runtime
 from aworld_cli.top_level_commands.invocation import parse_command_invocation_args
 
 
 def _register_interactive_options(parser: argparse.ArgumentParser) -> None:
+    register_async_options(parser)
     parser.add_argument("--model", type=str)
     parser.add_argument(
         "--agent",
@@ -110,6 +112,7 @@ class InteractiveTopLevelCommand:
                 local_dirs=_resolve_agent_dirs(invocation_args.agent_dir),
                 agent_files=invocation_args.agent_file,
                 session_id=None,
+                cli_mode=cli_async_mode(invocation_args),
                 self_evolve_config=_self_evolve_config_from_cli_mode(
                     invocation_args.evolve,
                     judge_agent=invocation_args.judge_agent,

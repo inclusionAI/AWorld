@@ -5,6 +5,7 @@ from pathlib import Path
 
 from aworld_gateway import GATEWAY_DISPLAY_NAME
 from aworld_cli import gateway_cli
+from aworld_cli.commands.async_cmd import cli_async_mode
 from aworld_cli.runtime_bootstrap import RuntimeBootstrapError, bootstrap_runtime
 
 
@@ -51,6 +52,7 @@ class GatewayTopLevelCommand:
         from aworld_cli.main import _resolve_agent_dirs, _show_banner, init_middlewares
 
         global_args = gateway_cli.parse_gateway_global_args(context.argv)
+        mode = cli_async_mode(global_args)
         try:
             bootstrap_runtime(
                 env_file=global_args.env_file,
@@ -68,6 +70,7 @@ class GatewayTopLevelCommand:
                 remote_backends=global_args.remote_backend,
                 local_dirs=_resolve_agent_dirs(global_args.agent_dir),
                 agent_files=global_args.agent_file,
+                **({"cli_mode": mode} if mode is not None else {}),
             )
         )
         return 0

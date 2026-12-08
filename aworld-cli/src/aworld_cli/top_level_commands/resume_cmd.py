@@ -5,12 +5,14 @@ import asyncio
 import sys
 
 from aworld_cli.core.session_restore import resolve_session_record
+from aworld_cli.commands.async_cmd import cli_async_mode, register_async_options
 from aworld_cli.core.session_store import CliSessionStore
 from aworld_cli.runtime_bootstrap import RuntimeBootstrapError, bootstrap_runtime
 from aworld_cli.top_level_commands.invocation import find_command_index
 
 
 def _register_resume_options(parser: argparse.ArgumentParser, *, include_prompt_remainder: bool = True) -> None:
+    register_async_options(parser)
     parser.add_argument("session_id", nargs="?")
     parser.add_argument("--last", action="store_true", help="Resume the latest session.")
     parser.add_argument("--all", action="store_true", help="Search sessions from all working directories.")
@@ -102,6 +104,7 @@ async def _run_resume_mode(
     require_same_resume_agent: bool,
     resume_cwd: str,
     fail_on_missing_agent: bool,
+    cli_mode: str | None = None,
 ) -> None:
     from aworld_cli.main import _run_direct_mode, _run_interactive_mode
 
@@ -125,6 +128,7 @@ async def _run_resume_mode(
             show_start_banner=False,
             show_iteration_header=False,
             echo_prompt_as_turn=True,
+            cli_mode=cli_mode,
         )
 
     await _run_interactive_mode(
@@ -139,6 +143,7 @@ async def _run_resume_mode(
         require_same_resume_agent=require_same_resume_agent,
         resume_cwd=resume_cwd,
         fail_on_missing_agent=fail_on_missing_agent,
+        cli_mode=cli_mode,
     )
 
 
@@ -215,6 +220,7 @@ class ResumeTopLevelCommand:
         local_dirs = _resolve_agent_dirs(invocation_args.agent_dir)
         asyncio.run(
             _run_resume_mode(
+                cli_mode=cli_async_mode(invocation_args),
                 session_id=record.session_id,
                 agent_name=agent_name,
                 requested_skill_names=invocation_args.skill,

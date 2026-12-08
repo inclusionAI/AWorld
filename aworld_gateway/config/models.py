@@ -18,6 +18,7 @@ class GatewayServerConfig(StrictConfigModel):
 class BaseChannelConfig(StrictConfigModel):
     enabled: bool = False
     default_agent_id: Optional[str] = None
+    enable_async: Optional[bool] = None
 
 
 class TelegramChannelConfig(BaseChannelConfig):

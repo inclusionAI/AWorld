@@ -22,6 +22,7 @@ _BUILTIN_COMMAND_MODULES: tuple[tuple[str, str], ...] = (
     ("aworld_cli.commands.cron_cmd", "cron"),
     ("aworld_cli.commands.dispatch", "dispatch"),
     ("aworld_cli.commands.tasks", "tasks"),
+    ("aworld_cli.commands.async_cmd", "async"),
     ("aworld_cli.commands.plugins_cmd", "plugins"),
 )
 
@@ -162,7 +163,13 @@ class CommandBridge:
                 )
 
             if command_type == "tool":
-                result = await command.execute(context)
+                result = None
+                if command_name == "tasks":
+                    from aworld_cli.commands.async_cmd import cancel_background_subagent_command
+
+                    result = cancel_background_subagent_command(context)
+                if result is None:
+                    result = await command.execute(context)
             elif command_type == "prompt":
                 prompt = await command.get_prompt(context)
                 result = await prompt_executor(

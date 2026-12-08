@@ -637,9 +637,23 @@ class AgentMemoryConfig(BaseConfig):
         return new_instance
 
 
+class AsyncExecutionConfig(BaseConfig):
+    """Async agent execution settings. An unset enabled value inherits policy."""
+
+    enabled: Optional[bool] = None
+    backend: Literal["auto", "local_file", "distributed"] = "auto"
+    enable_wakeup_merge: bool = True
+    enable_live_steering: bool = True
+    background_timeout_seconds: int = Field(default=1800, gt=0)
+    max_concurrent_subtasks: int = Field(default=4, gt=0)
+    sandbox_sharing: Literal["shared", "isolated"] = "shared"
+    checkpoint_retention: int = Field(default=3, ge=1)
+
+
 class AgentConfig(BaseConfig):
     llm_config: ModelConfig = ModelConfig()
     memory_config: AgentMemoryConfig = AgentMemoryConfig()
+    async_config: AsyncExecutionConfig = Field(default_factory=AsyncExecutionConfig)
 
     # default reset init in first
     need_reset: bool = True

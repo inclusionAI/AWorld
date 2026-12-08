@@ -114,7 +114,9 @@ async def handle_chat_completion_local(
             swarm=swarm,
             context_config=context_config,
             console=None,  # No console output for HTTP API
-            session_id=session_id
+            session_id=session_id,
+            cli_async_mode=getattr(request.app.state, "cli_async_mode", None),
+            agent_enable_async=getattr(agent, "enable_async", None),
         )
         
         # Execute chat
@@ -325,6 +327,7 @@ class HttpProtocol(AppProtocol):
         title: str = "AWorld Agent App",
         version: str = "0.1.0",
         lifespan: Optional[Callable[[FastAPI], any]] = None,
+        cli_async_mode: str | None = None,
         **kwargs
     ):
         """
@@ -352,6 +355,7 @@ class HttpProtocol(AppProtocol):
         
         # If app_str is a FastAPI instance, register chat routes automatically
         if isinstance(app_str, FastAPI):
+            app_str.state.cli_async_mode = cli_async_mode
             self._register_chat_routes(app_str)
         
         self.config = uvicorn.Config(

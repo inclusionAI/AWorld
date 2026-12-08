@@ -11,7 +11,17 @@ from aworld.agents.llm_agent import Agent
 from aworld.config import RunConfig
 from aworld.config.conf import TaskConfig
 from aworld.core.agent.base import BaseAgent
-from aworld.core.common import ActionModel, Observation
+from aworld.core.async_policy import (
+    ASYNC_SUBAGENT_ACTIONS,
+    ASYNC_SUBAGENT_TOOL_NAMES,
+    async_action_disabled_observation,
+    bind_effective_async_policy,
+    check_async_action_execution_allowed,
+    get_agent_async_policy,
+    get_async_action_agent,
+    get_effective_async_policy,
+)
+from aworld.core.common import ActionModel, Observation, TaskStatusValue
 from aworld.core.context.amni import AmniContextConfig
 from aworld.core.context.base import Context
 from aworld.core.task import Task, TaskResponse
@@ -48,6 +58,22 @@ async def exec_tool(tool_name: str,
         parent_task: Framework-owned execution parent for subtask lifetime bounds.
     """
     actions = [ActionModel(tool_name=tool_name, action_name=action_name, params=params, agent_name=agent_name)]
+    agent = None
+    if tool_name in ASYNC_SUBAGENT_TOOL_NAMES and action_name in ASYNC_SUBAGENT_ACTIONS:
+        agent = get_async_action_agent(context, agent_name)
+        if not check_async_action_execution_allowed(
+            tool_name, action_name, context=context, agent=agent
+        ):
+            observation = async_action_disabled_observation(actions[0])
+            return TaskResponse(
+                answer=observation,
+                context=context,
+                status=TaskStatusValue.FAILED,
+                msg=observation.content,
+                failure_code="async_mode_disabled",
+            )
+        if context is not None and get_effective_async_policy(context) is None:
+            bind_effective_async_policy(context, get_agent_async_policy(context, agent))
     if parent_task is None:
         get_task = getattr(context, "get_task", None)
         try:
@@ -59,7 +85,10 @@ async def exec_tool(tool_name: str,
                 is_sub_task=sub_task,
                 parent_task=parent_task if sub_task else None,
                 group_id=task_group_id,
-                session_id=context.session_id)
+                session_id=getattr(context, "session_id", None))
+    if agent is not None:
+        task._async_action_agent = agent
+        task._async_action_swarm = getattr(context, "swarm", None)
     if outputs:
         task.outputs = outputs
     runners = await choose_runners([task], agent_oriented=False)

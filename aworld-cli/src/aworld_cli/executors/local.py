@@ -33,12 +33,20 @@ from aworld.core.context.execution_state import (
     ARTIFACT_MEDIA_RECOVERY_EXHAUSTED_REASON,
 )
 from aworld.core.task import Task, TaskResponse
+from aworld.core.async_policy import (
+    bind_effective_async_policy,
+    get_agent_async_config,
+    get_swarm_async_agent,
+    resolve_effective_async_policy,
+)
+from aworld.core.tool.builtin.spawn_subagent_tool import drain_background_subagents
 from aworld.logs.util import logger, summarize_llm_payload_for_log, summarize_tool_calls_for_log
 from aworld.memory.main import _default_file_memory_store
 from aworld.runner import Runners
 from aworld.utils.runtime_state import runtime_state_path
 from aworld_cli.core.plugin_manager import PluginManager
 from aworld_cli.core.runtime_completion import configure_runtime_completion
+from aworld_cli.core.session_store import CliSessionStore
 from aworld_cli.core.skill_activation_resolver import (
     ResolvedSkillSet,
     SkillActivationResolver,
@@ -153,6 +161,20 @@ def _usage_log_summary(usage: Any) -> dict[str, Any]:
     }
 
 
+def resolve_local_async_policy(
+    swarm, *, cli_mode=None, session_mode=None, one_shot_host=False,
+    channel_enable_async=None, agent_enable_async=None,
+):
+    root = get_swarm_async_agent(swarm)
+    if agent_enable_async is None:
+        agent_enable_async = getattr(root, "enable_async", None)
+    return resolve_effective_async_policy(
+        cli_mode=cli_mode, session_mode=session_mode, one_shot_host=one_shot_host,
+        channel_enable_async=channel_enable_async, agent_enable_async=agent_enable_async,
+        async_config=get_agent_async_config(root),
+    )
+
+
 class LocalAgentExecutor(BaseAgentExecutor):
     """
     Executor for local agents.
@@ -187,6 +209,10 @@ class LocalAgentExecutor(BaseAgentExecutor):
         hooks: Optional[List[str]] = None,
         runtime_skill_paths: Optional[List[str]] = None,
         isolated_candidate_skill_paths: Optional[List[str]] = None,
+        cli_async_mode: str | None = None,
+        one_shot_host: bool = False,
+        agent_enable_async: bool | None = None,
+        async_session_store: CliSessionStore | None = None,
     ):
         """
         Initialize local agent executor.
@@ -208,6 +234,12 @@ class LocalAgentExecutor(BaseAgentExecutor):
         # Local-specific initialization
         self.swarm = swarm
         self.context_config = context_config
+        self._cli_async_mode = cli_async_mode
+        self._one_shot_host = one_shot_host
+        self._agent_enable_async = agent_enable_async
+        self._channel_enable_async = None
+        self._async_session_store = async_session_store
+        self._session_async_modes: dict[str, str] = {}
         self._hooks_config = hooks or []
         self._hooks = self._load_hooks()
         self.runtime_skill_paths = tuple(
@@ -234,6 +266,21 @@ class LocalAgentExecutor(BaseAgentExecutor):
         self._last_task_progress_hook_at: float | None = None
         self._resume_context_checkpoint_once = False
         self._context_checkpoint_restored_for_task = False
+
+    def set_session_async_mode(self, session_id: str, mode: str) -> None:
+        self._session_async_modes[session_id] = mode
+
+    async def resolve_session_async_policy(self, session_id: str):
+        override = self._session_async_modes.get(session_id)
+        store = self._async_session_store or CliSessionStore()
+        return resolve_local_async_policy(
+            self.swarm,
+            cli_mode=None if override is not None else self._cli_async_mode,
+            session_mode=override if override is not None else store.get_async_mode(session_id),
+            one_shot_host=self._one_shot_host,
+            channel_enable_async=self._channel_enable_async,
+            agent_enable_async=self._agent_enable_async,
+        )
 
     def _record_cli_session_transcript_turn(
         self,
@@ -1241,6 +1288,7 @@ class LocalAgentExecutor(BaseAgentExecutor):
         hook_result = await self._execute_hooks(ExecutorHookPoint.POST_BUILD_TASK, **hook_kwargs)
         # Get updated task from kwargs
         task = hook_kwargs.get('task', task)
+        bind_effective_async_policy(task.context, await self.resolve_session_async_policy(session_id))
 
         return task
 
@@ -1960,10 +2008,8 @@ class LocalAgentExecutor(BaseAgentExecutor):
             # erase the skills that were actually activated for this run.
             self.last_skill_activation_evidence = task_skill_activation_evidence
             try:
-                from aworld_cli.core.session_store import CliSessionStore
-
                 if not internal_acceptance_segment:
-                    CliSessionStore().record_turn(
+                    (self._async_session_store or CliSessionStore()).record_turn(
                         session_id=self.session_id,
                         cwd=os.getcwd(),
                         agent_name=getattr(getattr(self.swarm, "conf", None), "name", None) or "Aworld",
@@ -2675,6 +2721,7 @@ class LocalAgentExecutor(BaseAgentExecutor):
                 # Consume all stream events (Ctrl+C raises CancelledError/KeyboardInterrupt → abort and return)
                 try:
                     await consume_stream()
+                    await drain_background_subagents(task)
                 except _PauseForQueuedSteeringCheckpoint:
                     self._reset_active_steering_buffer()
                     self._publish_hud_task_finished(task.id, task_status="idle")

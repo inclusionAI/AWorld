@@ -28,6 +28,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Literal, Mapping, Optional
 
 from aworld.config.conf import ConfigDict
+from aworld.core.async_policy import (
+    bind_effective_async_policy,
+    get_effective_async_policy,
+    parse_strict_tri_state_bool,
+)
 from aworld.logs.util import logger
 from aworld.utils.runtime_state import get_runtime_state_root
 from aworld.utils.skill_loader import extract_front_matter
@@ -346,6 +351,12 @@ class SubagentManager:
                         mcp_servers = front_matter.get('mcp_servers', [])
                         disallowed_tools = front_matter.get('disallowedTools', [])
                         model = front_matter.get('model', 'inherit')
+                        enable_async = parse_strict_tri_state_bool(
+                            front_matter.get('enable_async'), 'enable_async'
+                        )
+                        enable_subagent = parse_strict_tri_state_bool(
+                            front_matter.get('enable_subagent'), 'enable_subagent'
+                        )
 
                         # Create SubagentInfo
                         subagent_info = SubagentInfo(
@@ -361,6 +372,8 @@ class SubagentManager:
                                 'mcp_servers': mcp_servers,
                                 'disallowedTools': disallowed_tools,
                                 'model': model,
+                                'enable_async': enable_async,
+                                'enable_subagent': enable_subagent,
                                 'file_path': str(md_file)
                             }
                         )
@@ -386,8 +399,7 @@ class SubagentManager:
                     except Exception as e:
                         logger.error(
                             f"SubagentManager.scan_agent_md_files: "
-                            f"Failed to parse {md_file}: {e}",
-                            exc_info=True
+                            f"Failed to parse {md_file}: {e}"
                         )
                         # Continue scanning other files
 
@@ -446,7 +458,7 @@ class SubagentManager:
 
         try:
             await scan_task
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             async with self._registry_lock:
                 if self._agent_md_scan_task is scan_task:
                     self._agent_md_scan_task = None
@@ -461,6 +473,13 @@ class SubagentManager:
                     f"SubagentManager._ensure_agent_md_scanned: "
                     f"Lazy scan completed, {len(self._available_subagents)} subagents available"
                 )
+
+    async def ensure_candidates_discovered(self) -> None:
+        """Complete the lazy Markdown scan before inspecting the roster."""
+        await self._ensure_agent_md_scanned()
+
+    def has_available_subagents(self) -> bool:
+        return bool(self._available_subagents)
 
     def generate_system_prompt_section(self, max_subagents: int = 10) -> str:
         """
@@ -600,6 +619,9 @@ class SubagentManager:
             sub_task_id=sub_task_id,
             task_type=task_type
         )
+        policy = get_effective_async_policy(current_context)
+        if policy is not None:
+            bind_effective_async_policy(sub_context, policy)
 
         context_pack = None
         child_depth = kwargs.pop(
@@ -1455,6 +1477,8 @@ class SubagentManager:
             desc=info.description,
             system_prompt=system_prompt,
             tool_names=filtered_tools,
+            enable_async=config.get('enable_async'),
+            enable_subagent=config.get('enable_subagent') is True,
             sandbox=self.agent.sandbox  # Share sandbox (stateless)
         )
 

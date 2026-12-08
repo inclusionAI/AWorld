@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import os
 import socket
+from inspect import Parameter, signature
 from pathlib import Path
 from typing import Sequence
 
@@ -64,6 +65,9 @@ def build_gateway_parser() -> argparse.ArgumentParser:
 
 
 def register_gateway_subcommands(parser: argparse.ArgumentParser) -> None:
+    from aworld_cli.commands.async_cmd import register_async_options
+
+    register_async_options(parser)
     subparsers = parser.add_subparsers(
         dest="gateway_action",
         help="Gateway action to perform",
@@ -82,7 +86,10 @@ def register_gateway_subcommands(parser: argparse.ArgumentParser) -> None:
 
 
 def build_gateway_global_parser() -> argparse.ArgumentParser:
+    from aworld_cli.commands.async_cmd import register_async_options
+
     parser = argparse.ArgumentParser(add_help=False)
+    register_async_options(parser)
     parser.add_argument("--env-file", default=".env")
     parser.add_argument("--remote-backend", action="append")
     parser.add_argument("--agent-dir", action="append")
@@ -279,6 +286,7 @@ async def serve_gateway(
     remote_backends: list[str] | None,
     local_dirs: list[str] | None,
     agent_files: list[str] | None,
+    cli_mode: str | None = None,
 ) -> None:
     resolved_base_dir = Path.cwd() if base_dir is None else Path(base_dir)
     previous_disable_console_log = os.environ.get("AWORLD_DISABLE_CONSOLE_LOG")
@@ -304,10 +312,18 @@ async def serve_gateway(
 
         config = GatewayConfigLoader(base_dir=resolved_base_dir).load_or_init()
         artifact_service = _build_artifact_service(base_dir=resolved_base_dir, config=config)
+        backend = LocalCliAgentBackend(cli_mode=cli_mode) if cli_mode is not None else LocalCliAgentBackend()
+        router_parameters = signature(GatewayRouter).parameters
+        router_options = {}
+        if "channels_config" in router_parameters or any(
+            parameter.kind == Parameter.VAR_KEYWORD for parameter in router_parameters.values()
+        ):
+            router_options["channels_config"] = config.channels
         router = GatewayRouter(
             session_binding=SessionBinding(),
             agent_resolver=AgentResolver(default_agent_id=config.default_agent_id),
-            agent_backend=LocalCliAgentBackend(),
+            agent_backend=backend,
+            **router_options,
         )
         runtime = GatewayRuntime(
             config=config,

@@ -168,7 +168,7 @@ class CliSessionStore:
         if self._records:
             self._save()
 
-    def _save(self, dirty_session_ids: set[str] | None = None) -> None:
+    def _save(self, dirty_session_ids: set[str] | None = None, *, async_mode: str | None = None) -> None:
         dirty_session_ids = set(dirty_session_ids or self._records.keys())
         with _locked_index_file(self.index_path):
             merged_records = self._read_index_records()
@@ -179,6 +179,13 @@ class CliSessionStore:
                 if record.deleted_at:
                     merged_records.pop(session_id, None)
                 else:
+                    latest = merged_records.get(session_id)
+                    if async_mode is not None:
+                        record = latest or record
+                        record.metadata["async_mode"] = async_mode
+                        record.updated_at = utc_now_iso()
+                    elif latest is not None and "async_mode" in latest.metadata:
+                        record.metadata["async_mode"] = latest.metadata["async_mode"]
                     merged_records[session_id] = record
             payload = {
                 "version": 1,
@@ -199,6 +206,25 @@ class CliSessionStore:
         self._records[record.session_id] = record
         self._save({record.session_id})
         return record
+
+    def get_async_mode(self, session_id: str) -> str | None:
+        record = self._read_index_records().get(session_id)
+        return record.metadata.get("async_mode") if record is not None else None
+
+    def set_async_mode(
+        self, session_id: str, mode: str, *, cwd: str, agent_name: str | None = None
+    ) -> None:
+        from aworld.core.async_policy import ASYNC_MODES
+
+        if mode not in ASYNC_MODES:
+            raise ValueError(f"Invalid session async mode: {mode!r}")
+        if session_id not in self._records:
+            now = utc_now_iso()
+            self._records[session_id] = CliSessionRecord(
+                session_id=session_id, created_at=now, updated_at=now,
+                cwd=normalize_cwd(cwd), agent_name=agent_name or "Aworld", mode="interactive",
+            )
+        self._save({session_id}, async_mode=mode)
 
     def ensure_session(
         self,

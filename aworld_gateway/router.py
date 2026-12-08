@@ -3,17 +3,22 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime
-from inspect import isawaitable
+from functools import partial
+from inspect import Parameter, isawaitable, signature
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Protocol
 
 from aworld.runner import Runners
 
 from aworld_gateway.agent_resolver import AgentResolver
+from aworld_gateway.config.models import ChannelConfigMap
 from aworld_gateway.logging import get_gateway_logger
 from aworld_gateway.session_binding import SessionBinding
 from aworld_gateway.types import InboundEnvelope, OutboundEnvelope
 from aworld_cli.core.command_bridge import CommandBridge
+from aworld_cli.commands.async_cmd import is_async_session_command
+from aworld_cli.core.session_store import CliSessionStore
 from aworld_cli.core.tool_filter import temporary_tool_filter
 from aworld_cli.steering import STEERING_CAPTURED_ACK, SessionSteeringRuntime
 from aworld_cli.steering.observability import (
@@ -41,11 +46,14 @@ class AgentBackend(Protocol):
         text: str,
         on_output: Callable[[Any], Any] | None = None,
         allowed_tools: list[str] | None = None,
+        channel_enable_async: bool | None = None,
     ) -> str: ...
 
 
 class LocalCliAgentBackend:
-    def __init__(self, registry_cls: Any = None, executor_cls: Any = None) -> None:
+    def __init__(
+        self, registry_cls: Any = None, executor_cls: Any = None, *, cli_mode: str | None = None
+    ) -> None:
         if registry_cls is None:
             from aworld_cli.core.agent_registry import LocalAgentRegistry
 
@@ -57,6 +65,9 @@ class LocalCliAgentBackend:
 
         self._registry_cls = registry_cls
         self._executor_cls = executor_cls
+        self._cli_async_mode = cli_mode
+        self._session_async_modes: dict[str, str] = {}
+        self._async_session_store = CliSessionStore()
         self._session_runtime_by_id: dict[str, SessionSteeringRuntime] = {}
         self._active_run_by_session: dict[str, asyncio.Task[Any]] = {}
         self._session_state_lock = asyncio.Lock()
@@ -69,6 +80,7 @@ class LocalCliAgentBackend:
         text: str,
         on_output: Callable[[Any], Any] | None = None,
         allowed_tools: list[str] | None = None,
+        channel_enable_async: bool | None = None,
     ) -> str:
         runtime = self._runtime_for_session(session_id)
         current_task = asyncio.current_task()
@@ -92,23 +104,7 @@ class LocalCliAgentBackend:
                 raise ValueError(f"Agent not found: {agent_id}")
 
             context_config = getattr(agent, "context_config", None)
-            try:
-                swarm = await agent.get_swarm(None)
-            except (TypeError, AttributeError):
-                if TaskInput is None or ApplicationContext is None:
-                    raise
-                temp_task_input = TaskInput(
-                    user_id="gateway_user",
-                    session_id=f"temp_session_{datetime.now().strftime('%Y%m%d%H%M%S')}",
-                    task_id=f"temp_task_{datetime.now().strftime('%Y%m%d%H%M%S')}",
-                    task_content="",
-                    origin_user_input="",
-                )
-                temp_context = await ApplicationContext.from_input(
-                    temp_task_input,
-                    context_config=context_config,
-                )
-                swarm = await agent.get_swarm(temp_context)
+            swarm = await self._get_swarm(agent)
 
             executor = self._executor_cls(
                 swarm=swarm,
@@ -118,6 +114,11 @@ class LocalCliAgentBackend:
             )
             executor._base_runtime = runtime
             executor._allow_session_steering_checkpoints = True
+            executor._cli_async_mode = self._cli_async_mode
+            executor._agent_enable_async = getattr(agent, "enable_async", None)
+            executor._channel_enable_async = channel_enable_async
+            executor._session_async_modes = self._session_async_modes
+            executor._async_session_store = self._async_session_store
             runtime._steering.begin_task(session_id, f"gateway-{session_id}")
             with temporary_tool_filter(swarm, allowed_tools):
                 return await self._run_with_session_steering(
@@ -133,6 +134,53 @@ class LocalCliAgentBackend:
                 cleanup_result = executor.cleanup_resources()
                 if isawaitable(cleanup_result):
                     await cleanup_result
+
+    @staticmethod
+    async def _get_swarm(agent: Any):
+        try:
+            return await agent.get_swarm(None)
+        except (TypeError, AttributeError):
+            if TaskInput is None or ApplicationContext is None:
+                raise
+            timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+            temp_task_input = TaskInput(
+                user_id="gateway_user",
+                session_id=f"temp_session_{timestamp}",
+                task_id=f"temp_task_{timestamp}",
+                task_content="",
+                origin_user_input="",
+            )
+            temp_context = await ApplicationContext.from_input(
+                temp_task_input, context_config=getattr(agent, "context_config", None)
+            )
+            return await agent.get_swarm(temp_context)
+
+    def async_command_runtime(self, *, agent_id: str, channel_enable_async: bool | None):
+        return SimpleNamespace(
+            _async_agent_name=agent_id,
+            _async_session_store=self._async_session_store,
+            set_session_async_mode=self._session_async_modes.__setitem__,
+            resolve_session_async_policy=partial(
+                self._resolve_session_async_policy,
+                agent_id=agent_id, channel_enable_async=channel_enable_async,
+            ),
+        )
+
+    async def _resolve_session_async_policy(
+        self, session_id: str, *, agent_id: str, channel_enable_async: bool | None
+    ):
+        from aworld_cli.executors.local import resolve_local_async_policy
+
+        agent = self._registry_cls.get_agent(agent_id)
+        swarm = await self._get_swarm(agent) if agent is not None else None
+        override = self._session_async_modes.get(session_id)
+        return resolve_local_async_policy(
+            swarm,
+            cli_mode=None if override is not None else self._cli_async_mode,
+            session_mode=override or self._async_session_store.get_async_mode(session_id),
+            channel_enable_async=channel_enable_async,
+            agent_enable_async=getattr(agent, "enable_async", None),
+        )
 
     def _runtime_for_session(self, session_id: str) -> SessionSteeringRuntime:
         runtime = self._session_runtime_by_id.get(session_id)
@@ -413,11 +461,25 @@ class GatewayRouter:
         agent_resolver: AgentResolver,
         agent_backend: AgentBackend,
         command_bridge: CommandBridge | None = None,
+        channels_config: ChannelConfigMap | None = None,
     ) -> None:
         self._session_binding = session_binding
         self._agent_resolver = agent_resolver
         self._agent_backend = agent_backend
         self._command_bridge = command_bridge or CommandBridge()
+        self._channels_config = channels_config
+        try:
+            parameters = signature(agent_backend.run).parameters.values()
+        except (TypeError, ValueError):
+            parameters = ()
+        self._backend_accepts_channel_async = any(
+            parameter.kind == Parameter.VAR_KEYWORD
+            or (
+                parameter.name == "channel_enable_async"
+                and parameter.kind in (Parameter.KEYWORD_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
+            )
+            for parameter in parameters
+        )
 
     async def handle_inbound(
         self,
@@ -428,6 +490,7 @@ class GatewayRouter:
         session_agent_id: str | None = None,
         matched_route_agent_id: str | None = None,
         on_output: Callable[[Any], Any] | None = None,
+        channel_enable_async: bool | None = None,
     ) -> OutboundEnvelope:
         logger.info(
             "Gateway router inbound "
@@ -457,6 +520,20 @@ class GatewayRouter:
             f"channel={inbound.channel} conversation={inbound.conversation_id}"
         )
         router_on_output = on_output
+        if channel_enable_async is None:
+            channel = getattr(self._channels_config, inbound.channel, None)
+            channel_enable_async = getattr(channel, "enable_async", None)
+        channel_kwargs = {}
+        if channel_enable_async is not None and self._backend_accepts_channel_async:
+            channel_kwargs["channel_enable_async"] = channel_enable_async
+
+        command_runtime = None
+        if is_async_session_command(inbound.text):
+            build_runtime = getattr(self._agent_backend, "async_command_runtime", None)
+            if callable(build_runtime):
+                command_runtime = build_runtime(
+                    agent_id=resolved_agent_id, channel_enable_async=channel_enable_async
+                )
 
         async def _execute_prompt_command(
             *,
@@ -469,6 +546,7 @@ class GatewayRouter:
                 "session_id": session_id,
                 "text": prompt,
                 "allowed_tools": allowed_tools,
+                **channel_kwargs,
             }
             output_callback = on_output if on_output is not None else router_on_output
             if output_callback is not None:
@@ -481,6 +559,7 @@ class GatewayRouter:
             session_id=session_id,
             prompt_executor=_execute_prompt_command,
             on_output=on_output,
+            **({"runtime": command_runtime} if command_runtime is not None else {}),
         )
         if command_result.handled:
             outbound = OutboundEnvelope(
@@ -501,6 +580,7 @@ class GatewayRouter:
             "agent_id": resolved_agent_id,
             "session_id": session_id,
             "text": inbound.text,
+            **channel_kwargs,
         }
         if on_output is not None:
             backend_run_kwargs["on_output"] = on_output

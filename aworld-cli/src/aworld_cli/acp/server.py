@@ -17,8 +17,11 @@ from aworld.output.base import MessageOutput
 from aworld.runner import Runners
 
 from .bootstrap import bootstrap_acp_plugins
+from ..commands.async_cmd import is_async_session_command
 from ..core.command_bridge import CommandBridge
+from ..core.session_store import CliSessionStore
 from ..core.tool_filter import temporary_tool_filter
+from ..executors.local import resolve_local_async_policy
 from .cron_bridge import AcpCronBridge
 from .errors import (
     AWORLD_ACP_APPROVAL_UNSUPPORTED,
@@ -98,6 +101,7 @@ class AcpExecutorOutputBridge:
         bootstrap_func: Any | None = None,
         plugin_runtime_cls: Any | None = None,
         bootstrap_base_dir: Path | None = None,
+        cli_mode: str | None = None,
     ) -> None:
         if registry_cls is None:
             from aworld_cli.core.agent_registry import LocalAgentRegistry
@@ -124,7 +128,24 @@ class AcpExecutorOutputBridge:
         self._agent_load_lock = asyncio.Lock()
         self._bootstrap = bootstrap_func(bootstrap_base_dir or Path.cwd())
         self._steering = SteeringCoordinator()
+        self._cli_async_mode = cli_mode
+        self._session_async_modes: dict[str, str] = {}
+        self._async_session_store = CliSessionStore()
         self._emit_bootstrap_warnings()
+
+    def set_session_async_mode(self, session_id: str, mode: str) -> None:
+        self._session_async_modes[session_id] = mode
+
+    async def resolve_session_async_policy(self, session_id: str):
+        agent = await self._resolve_agent()
+        swarm = await self._get_swarm_with_context_fallback(agent) if agent else None
+        override = self._session_async_modes.get(session_id)
+        return resolve_local_async_policy(
+            swarm,
+            cli_mode=None if override is not None else self._cli_async_mode,
+            session_mode=override or self._async_session_store.get_async_mode(session_id),
+            agent_enable_async=getattr(agent, "enable_async", None),
+        )
 
     async def stream_outputs(
         self,
@@ -345,6 +366,10 @@ class AcpExecutorOutputBridge:
             steering=self._steering,
         )
         executor._allow_session_steering_checkpoints = True
+        executor._cli_async_mode = self._cli_async_mode
+        executor._agent_enable_async = getattr(agent, "enable_async", None)
+        executor._session_async_modes = self._session_async_modes
+        executor._async_session_store = self._async_session_store
         return executor, restore_sandbox_state
 
     def _build_plugin_runtime(self, record: AcpSessionRecord) -> Any | None:
@@ -490,12 +515,13 @@ class AcpStdioServer:
         *,
         output_bridge: Any | None = None,
         command_bridge: Any | None = None,
+        cli_mode: str | None = None,
     ) -> None:
         self._session_store = AcpSessionStore()
         self._turns = TurnController()
         self._state_by_session: dict[str, dict[str, Any]] = {}
         self._write_lock = asyncio.Lock()
-        self._output_bridge = output_bridge or AcpExecutorOutputBridge()
+        self._output_bridge = output_bridge or AcpExecutorOutputBridge(cli_mode=cli_mode)
         self._command_bridge = command_bridge or CommandBridge()
         self._cron_runtime_lock = asyncio.Lock()
         self._cron_runtime_started = False
@@ -611,9 +637,13 @@ class AcpStdioServer:
         await self._ensure_cron_runtime_started()
 
         resume_paused = self._turns.is_paused(session_id)
+        async_command = is_async_session_command(prompt_text)
+        background_cancel = prompt_text.split()[:2] == ["/tasks", "cancel"]
+        session_command = async_command or background_cancel
 
         if (
             not resume_paused
+            and not session_command
             and self._turns.has_active_turn(session_id)
             and hasattr(self._output_bridge, "queue_steering")
         ):
@@ -800,7 +830,7 @@ class AcpStdioServer:
                 )
             return self._response(request_id, {"status": "completed"})
 
-        if resume_paused:
+        if resume_paused and not session_command:
             resume_prompt = self._prepare_paused_resume_prompt(
                 record=record,
                 steering_text=prompt_text,
@@ -828,8 +858,8 @@ class AcpStdioServer:
         command_result = await self._command_bridge.execute(
             text=prompt_text,
             cwd=record.cwd,
-            session_id=session_id,
-            runtime=self,
+            session_id=record.aworld_session_id if session_command else session_id,
+            runtime=self._output_bridge if async_command else self,
             prompt_executor=_execute_prompt_command,
         )
         if command_result.handled:
@@ -1443,7 +1473,7 @@ class AcpStdioServer:
         return _ERROR_DETAIL_MESSAGES.get(code, code)
 
 
-async def run_stdio_server() -> int:
+async def run_stdio_server(*, cli_mode: str | None = None) -> int:
     _bootstrap_acp_memory()
 
     output_bridge = None
@@ -1452,5 +1482,5 @@ async def run_stdio_server() -> int:
 
         output_bridge = DeterministicSelfTestOutputBridge()
 
-    server = AcpStdioServer(output_bridge=output_bridge)
+    server = AcpStdioServer(output_bridge=output_bridge, cli_mode=cli_mode)
     return await server.run()

@@ -2442,10 +2442,31 @@ class AWorldCLI:
         executor_task: asyncio.Task,
         workspace_path: str | None = None,
         task_id: str | None = None,
+        executor_instance: Any = None,
     ) -> bool:
         normalized = (user_input or "").strip()
         if not normalized:
             return True
+
+        if normalized.startswith("/"):
+            from .commands.async_cmd import cancel_background_subagent_command, is_async_session_command
+
+            name, _, arguments = normalized[1:].partition(" ")
+            context = CommandContext(
+                cwd=workspace_path or os.getcwd(), user_args=arguments,
+                runtime=runtime, executor=executor_instance, session_id=session_id,
+            )
+            if is_async_session_command(normalized):
+                command = CommandRegistry.get("async")
+                if command is not None:
+                    result = await command.execute(context)
+                    self._append_active_steering_history("system_notice", result)
+                    return True
+            if name == "tasks":
+                result = cancel_background_subagent_command(context)
+                if result is not None:
+                    self._append_active_steering_history("system_notice", result)
+                    return True
 
         steering = getattr(runtime, "_steering", None) if runtime is not None else None
         pending_count = 0
@@ -2902,6 +2923,7 @@ class AWorldCLI:
                     executor_task=executor_task,
                     workspace_path=getattr(getattr(executor_instance, "context", None), "workspace_path", None),
                     task_id=getattr(getattr(executor_instance, "context", None), "task_id", None),
+                    executor_instance=executor_instance,
                 )
                 if executor_task.done() or executor_task.cancelling():
                     result = await self._await_active_executor_result(executor_task)
@@ -3690,8 +3712,17 @@ class AWorldCLI:
                                     # Route by command type
                                     if command_type == "tool":
                                         # Tool command: Direct execution
-                                        result = await command.execute(cmd_context)
-                                        self.console.print(result)
+                                        result = None
+                                        if cmd_name == "tasks":
+                                            from .commands.async_cmd import cancel_background_subagent_command
+
+                                            result = cancel_background_subagent_command(cmd_context)
+                                        if result is None:
+                                            result = await command.execute(cmd_context)
+                                        if cmd_name == "async":
+                                            self.console.print(result, markup=False)
+                                        else:
+                                            self.console.print(result)
                                         continue
                                     elif command_type == "prompt":
                                         # Prompt command: Generate prompt for agent, then execute with tool filtering

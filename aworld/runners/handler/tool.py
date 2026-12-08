@@ -6,6 +6,12 @@ from typing import AsyncGenerator
 
 from aworld.config import ConfigDict
 from aworld.core.agent.base import is_agent
+from aworld.core.async_policy import (
+    ASYNC_SUBAGENT_TOOL_NAMES,
+    async_action_disabled_observation,
+    check_async_action_execution_allowed,
+    get_async_action_agent,
+)
 from aworld.core.common import ActionModel, TaskItem, Observation, ActionResult
 from aworld.core.event.base import Message, Constants, TopicType, AgentMessage, MemoryEventMessage, MemoryEventType
 from aworld.core.tool.base import AsyncTool, Tool, ToolFactory, maybe_await
@@ -71,6 +77,34 @@ class DefaultToolHandler(ToolHandler):
             if is_agent(act):
                 logger.warning(f"somethings wrong, {act} is an agent.")
                 continue
+
+            if act.tool_name in ASYNC_SUBAGENT_TOOL_NAMES:
+                agent = get_async_action_agent(message.context, act.agent_name)
+                if not check_async_action_execution_allowed(
+                    act.tool_name, act.action_name, context=message.context, agent=agent
+                ):
+                    observation = async_action_disabled_observation(act)
+                    if agent is not None:
+                        memory_msg = MemoryEventMessage(
+                            payload=observation.action_result[0],
+                            agent=agent,
+                            memory_event_type=MemoryEventType.TOOL,
+                            headers=headers,
+                        )
+                        try:
+                            future = await send_message_with_future(memory_msg)
+                            await future.wait(context=message.context)
+                        except Exception as exc:
+                            logger.warning(f"Could not record the disabled async tool call: {exc}")
+                    yield AgentMessage(
+                        category=Constants.AGENT,
+                        payload=observation,
+                        sender=act.tool_name,
+                        session_id=message.session_id,
+                        receiver=act.agent_name,
+                        headers=message.headers,
+                    )
+                    continue
 
             if self.tool_need_registered(act.tool_name, message) and act.tool_name not in tool_mapping:
                 # dynamic only use default config in module.

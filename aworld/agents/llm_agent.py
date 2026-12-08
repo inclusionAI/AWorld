@@ -36,6 +36,13 @@ from aworld.core.agent.base import (
     is_agent,
     AgentFactory,
 )
+from aworld.core.async_policy import (
+    ASYNC_SUBAGENT_ACTIONS,
+    ASYNC_SUBAGENT_TOOL_NAMES,
+    bind_effective_async_policy,
+    get_agent_async_policy,
+    get_effective_async_policy,
+)
 from aworld.core.common import (
     ActionResult,
     Observation,
@@ -198,6 +205,18 @@ _DEFER_ADAPTIVE_MEMORY_PROJECTION = contextvars.ContextVar(
     "aworld_defer_adaptive_memory_projection",
     default=False,
 )
+
+
+@dataclass
+class _AgentToolView:
+    agent: "LLMAgent"
+    tools: list
+    mapping: dict
+    subagent_section: str = ""
+
+
+_AGENT_TOOL_VIEW = contextvars.ContextVar("aworld_agent_tool_view", default=None)
+turn_tool_name_filter = contextvars.ContextVar("aworld_turn_tool_name_filter", default=None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1172,6 +1191,7 @@ class LLMAgent(BaseAgent[Observation, List[ActionModel]]):
         tool_surface_probes: Sequence[CapabilityProbe] | None = None,
         enable_subagent: bool = False,
         subagent_search_paths: List[str] = None,
+        enable_async: Optional[bool] = None,
         **kwargs,
     ):
         """A api class implementation of agent, using the `Observation` and `List[ActionModel]` protocols.
@@ -1196,9 +1216,8 @@ class LLMAgent(BaseAgent[Observation, List[ActionModel]]):
                                        policy. Ordinary callers should omit it;
                                        explicit off/observe policies are retained
                                        for rollback and controlled experiments.
-            enable_subagent: Enable subagent delegation capability. When True, agent can spawn specialized subagents
-                             to handle subtasks autonomously. Automatically adds spawn_subagent tool and scans for
-                             available subagents (TeamSwarm members + agent.md files). Default: False.
+            enable_subagent: Enable subagent delegation capability. Default: False.
+            enable_async: Declare async subagent execution or inherit the agent configuration.
             subagent_search_paths: Custom directories to search for agent.md files. If None, uses default paths:
                                    ['./.aworld/agents', '~/.aworld/agents', './agents']. Only used when enable_subagent=True.
         """
@@ -1246,13 +1265,27 @@ class LLMAgent(BaseAgent[Observation, List[ActionModel]]):
         self._generation_budget_explicit_fields = frozenset(
             str(name) for name in source_fields if str(name).startswith("generation_")
         )
+        copied_tool_names = list(tool_names) if tool_names is not None else []
+        source_async_config = (
+            conf.get("async_config") if isinstance(conf, dict) else getattr(conf, "async_config", None)
+        )
+        configured_async = (
+            source_async_config.get("enabled")
+            if isinstance(source_async_config, dict)
+            else getattr(source_async_config, "enabled", None)
+        )
+        self.enable_async = enable_async if enable_async is not None else configured_async
+        if self.enable_async is True:
+            enable_subagent = True
+            if ASYNC_SUBAGENT_TOOL_NAMES.isdisjoint(copied_tool_names):
+                copied_tool_names.append("async_spawn_subagent")
         super(Agent, self).__init__(
             name,
             conf,
             desc,
             agent_id,
             task=task,
-            tool_names=tool_names,
+            tool_names=copied_tool_names,
             agent_names=agent_names,
             mcp_servers=mcp_servers,
             mcp_config=mcp_config,
@@ -1330,6 +1363,7 @@ class LLMAgent(BaseAgent[Observation, List[ActionModel]]):
 
         # Initialize subagent capability if enabled
         self.enable_subagent = enable_subagent
+        self._subagent_search_paths = subagent_search_paths
         self.subagent_manager = None
         if enable_subagent:
             self._init_subagent(subagent_search_paths)
@@ -3836,68 +3870,98 @@ class LLMAgent(BaseAgent[Observation, List[ActionModel]]):
 
     def desc_transform(self, context: Context) -> None:
         """Transform of descriptions of supported tools, agents, and MCP servers in the framework to support function calls of LLM."""
-        sync_exec(self.async_desc_transform, context)
+        async def transform():
+            await self.async_desc_transform(context)
+            return self.tools, self.tool_mapping
+
+        self.tools, self.tool_mapping = sync_exec(transform)
+
+    def _current_tool_view(self) -> _AgentToolView | None:
+        view = _AGENT_TOOL_VIEW.get()
+        return view if view is not None and view.agent is self else None
+
+    @property
+    def tools(self):
+        view = self._current_tool_view()
+        return view.tools if view is not None else self._tools
+
+    @tools.setter
+    def tools(self, tools):
+        view = self._current_tool_view()
+        if view is not None:
+            view.tools = tools
+        else:
+            self._tools = tools
+
+    @property
+    def tool_mapping(self):
+        view = self._current_tool_view()
+        return view.mapping if view is not None else getattr(self, "_tool_mapping", {})
+
+    @tool_mapping.setter
+    def tool_mapping(self, mapping):
+        view = self._current_tool_view()
+        if view is not None:
+            view.mapping = mapping
+        else:
+            self._tool_mapping = mapping
+
+    def get_subagent_manager(self, context: Context):
+        """Reuse declared delegation or attach runtime delegation to the turn."""
+        if self.subagent_manager is not None:
+            return self.subagent_manager
+        if context is None or not get_agent_async_policy(context, self).enabled:
+            return None
+
+        from aworld.core.agent.subagent_manager import SubagentManager
+
+        owner = getattr(context, "_task", None) or context
+        managers = getattr(owner, "_async_subagent_managers", None)
+        if managers is None:
+            managers = owner._async_subagent_managers = {}
+        manager = managers.get(self.id())
+        if manager is None:
+            manager = managers[self.id()] = SubagentManager(
+                agent=self, agent_md_search_paths=self._subagent_search_paths
+            )
+        return manager
 
     async def async_desc_transform(self, context: Context) -> None:
         """Transform of descriptions of supported tools, agents, and MCP servers in the framework to support function calls of LLM."""
 
-        # Register TeamSwarm members as subagents if subagent capability is enabled
-        if self.enable_subagent and self.subagent_manager:
-            try:
-                swarm = context.swarm if hasattr(context, "swarm") else None
-                if swarm:
-                    # Register team members (idempotent operation)
-                    await self.subagent_manager.register_team_members(swarm)
+        policy = get_agent_async_policy(context, self)
+        if isinstance(context, Context):
+            if get_effective_async_policy(context) is None:
+                bind_effective_async_policy(context, policy)
+            # Existing subclasses customize the live surface through tools and
+            # tool_mapping. Keep those writes local to their execution coroutine.
+            _AGENT_TOOL_VIEW.set(_AgentToolView(self, [], {}))
 
-                    # Update system prompt with newly registered subagents
-                    subagent_section = (
-                        self.subagent_manager.generate_system_prompt_section()
-                    )
-                    if subagent_section:
-                        # Replace old subagent section while preserving content after it
-                        if "## Available Subagents" in self.system_prompt:
-                            # Split on section header
-                            parts = self.system_prompt.split(
-                                "## Available Subagents", 1
-                            )
-                            before_section = parts[0].rstrip()
-
-                            # Find the next section marker (##) after Available Subagents
-                            after_section = ""
-                            if len(parts) > 1:
-                                remaining = parts[1]
-                                # Look for next top-level section (## )
-                                next_section_match = remaining.find("\n## ")
-                                if next_section_match != -1:
-                                    # Preserve everything from the next section onward
-                                    after_section = "\n" + remaining[
-                                        next_section_match:
-                                    ].lstrip("\n")
-
-                            # Reconstruct: before + new subagent section + after
-                            self.system_prompt = (
-                                before_section
-                                + "\n\n"
-                                + subagent_section
-                                + after_section
-                            )
-                        else:
-                            # Append new section
-                            self.system_prompt += "\n\n" + subagent_section
-
-                        logger.debug(
-                            f"Agent '{self.name()}': Updated system prompt with "
-                            f"{len(self.subagent_manager._available_subagents)} available subagents "
-                            f"(including team members)"
-                        )
-            except Exception as e:
-                logger.error(
-                    f"Agent '{self.name()}': Failed to register team members as subagents: {e}"
-                )
+        tool_names = list(self.tool_names or ())
+        black_tool_actions = dict(self.black_tool_actions or {})
+        allow_background = False
+        manager = self.get_subagent_manager(context)
+        if manager is not None:
+            swarm = getattr(context, "swarm", None)
+            if swarm is not None:
+                await manager.register_team_members(swarm)
+            if policy.enabled:
+                await manager.ensure_candidates_discovered()
+                allow_background = manager.has_available_subagents()
+                if allow_background and ASYNC_SUBAGENT_TOOL_NAMES.isdisjoint(tool_names):
+                    tool_names.append("async_spawn_subagent")
+            view = self._current_tool_view()
+            if view is not None:
+                view.subagent_section = manager.generate_system_prompt_section()
+        if not allow_background:
+            for tool_name in ASYNC_SUBAGENT_TOOL_NAMES:
+                black_tool_actions[tool_name] = [
+                    *black_tool_actions.get(tool_name, ()),
+                    *ASYNC_SUBAGENT_ACTIONS,
+                ]
 
         # Stateless tool
         try:
-            tool_names = self.tool_names or []
             if getattr(
                 context.get_agent_context_config(self.id()),
                 "automated_reasoning_orchestrator",
@@ -3924,7 +3988,7 @@ class LLMAgent(BaseAgent[Observation, List[ActionModel]]):
             self.tools = tool_desc_transform(
                 get_tool_desc(),
                 tools=tool_names,
-                black_tool_actions=self.black_tool_actions,
+                black_tool_actions=black_tool_actions,
             )
         except:
             logger.warning(
@@ -3960,7 +4024,7 @@ class LLMAgent(BaseAgent[Observation, List[ActionModel]]):
                 filtered_mcp_tools = await self.sandbox.list_tools(
                     context,
                     server_names=self.mcp_servers,
-                    black_tool_actions=self.black_tool_actions,
+                    black_tool_actions=black_tool_actions,
                 )
 
                 processed_tools, tool_mapping = await process_mcp_tools(
@@ -3993,6 +4057,26 @@ class LLMAgent(BaseAgent[Observation, List[ActionModel]]):
 
         await self.process_by_ptc(self.tools, context)
         self._reconcile_live_tool_surface(context)
+        self.tools = self._filter_turn_tool_schemas(self.tools)
+        allowed = {schema.get("function", {}).get("name") for schema in self.tools}
+        if turn_tool_name_filter.get() is not None:
+            self.tool_mapping = {
+                name: origin for name, origin in self.tool_mapping.items() if name in allowed
+            }
+
+    def _filter_turn_tool_schemas(self, schemas):
+        allows = turn_tool_name_filter.get()
+        if allows is None:
+            return schemas
+        selected = []
+        for schema in schemas:
+            name = schema.get("function", {}).get("name", "")
+            origin = self.tool_mapping.get(name, name)
+            native = origin.removeprefix("mcp__").removeprefix("async_")
+            namespace = native.partition("__")[0]
+            if any(allows(value) for value in (name, origin, native, namespace)):
+                selected.append(schema)
+        return selected
 
     def _reconcile_live_tool_surface(self, context: Context) -> None:
         """Bind declared capabilities to this Agent's final live schemas."""
@@ -12288,16 +12372,23 @@ class LLMAgent(BaseAgent[Observation, List[ActionModel]]):
         from aworld.core.context.amni.prompt.prompt_ext import ContextPromptTemplate
         from aworld.core.context.amni import AmniContext
 
+        template = self.system_prompt
+        view = self._current_tool_view()
+        if view is not None and view.subagent_section:
+            before, header, prior = (template or "").partition("## Available Subagents")
+            _, next_header, remainder = prior.partition("\n## ")
+            suffix = next_header + remainder if header else ""
+            template = f"{before.rstrip()}\n\n{view.subagent_section}{suffix}"
         if isinstance(context, AmniContext):
             system_prompt_template = ContextPromptTemplate.from_template(
-                self.system_prompt
+                template
             )
             return await system_prompt_template.async_format(
                 context=context, task=content, tool_list=tool_list, agent_id=self.id()
             )
         else:
             system_prompt_template = StringPromptTemplate.from_template(
-                self.system_prompt
+                template
             )
             system_prompt = system_prompt_template.format(
                 context=context, task=content, tool_list=tool_list
@@ -12601,6 +12692,7 @@ class LLMAgent(BaseAgent[Observation, List[ActionModel]]):
             for tool in selected
         ):
             selected.append(recovery_tool)
+        selected = self._filter_turn_tool_schemas(selected)
         return self._filter_artifact_observation_tools(selected, context) or []
 
     @staticmethod
@@ -12711,6 +12803,9 @@ class LLMAgent(BaseAgent[Observation, List[ActionModel]]):
             "event_handler_name": self.event_handler_name,
             "event_driven": self.event_driven,
             "skill_configs": self.skill_configs,
+            "enable_subagent": self.enable_subagent,
+            "enable_async": self.enable_async,
+            "subagent_search_paths": self._subagent_search_paths,
             "_generation_budget_explicit_fields": tuple(
                 sorted(self._generation_budget_explicit_fields)
             ),

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 
 from aworld_cli.acp.cli import register_acp_subcommands
+from aworld_cli.commands.async_cmd import cli_async_mode, register_async_options
 
 
 class AcpTopLevelCommand:
@@ -25,6 +26,7 @@ class AcpTopLevelCommand:
             description=self.description,
             prog="aworld-cli acp",
         )
+        register_async_options(parser)
         register_acp_subcommands(parser)
 
     def run(self, args, context) -> int | None:
@@ -82,4 +84,5 @@ class AcpTopLevelCommand:
 
         from aworld_cli.acp.server import run_stdio_server
 
-        return asyncio.run(run_stdio_server())
+        mode = cli_async_mode(args)
+        return asyncio.run(run_stdio_server(cli_mode=mode) if mode is not None else run_stdio_server())
