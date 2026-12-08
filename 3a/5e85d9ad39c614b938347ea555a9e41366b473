@@ -1,0 +1,149 @@
+aworld-cli/src/aworld_cli/commands/__init__.py
+  s_87db9827db49db::t_109aae7d5cebbb 37,51
+aworld/core/agent/subagent_manager.py
+  s_87db9827db49db::t_55b125cb0df0cc 354-359,375-376,461,477-482,1480-1481
+  s_87db9827db49db::t_e3e87a92ad82ce 402
+  s_87db9827db49db::t_74c34caa606a69 31-35,622-624
+  s_87db9827db49db::t_d7ba345dff89c6 483
+aworld/core/async_policy.py
+  s_87db9827db49db::t_f9402ad8747809 191-193
+  s_87db9827db49db::t_5336cc7a64a208 167-170,174-175,177-178
+  s_87db9827db49db::t_cbe86b91e08471 11,188-190,196-203,208-226
+  s_87db9827db49db::t_878f04139fa0ee 204-207
+  s_87db9827db49db::t_d8d2f66750af20 133-142,194-195
+  s_87db9827db49db::t_11af75d06b2192 1-10,12-132,143-152,154,165-166,179-187
+  s_87db9827db49db::t_55b125cb0df0cc 153,155-164
+  s_87db9827db49db::t_044b8a14bf7af4 171-173,176
+aworld-cli/src/aworld_cli/main.py
+  s_87db9827db49db::t_5e3d3c9e967b10 23-24,1042,1168,1179-1181,1192-1223,1237-1238,1251-1253,1353,1377,1411,1433-1434,1489-1490,1499-1500,2505,2552-2553
+aworld-cli/src/aworld_cli/top_level_commands/resume_cmd.py
+  s_87db9827db49db::t_8b28027cccdd80 8,15,107,131,146,223
+aworld-cli/src/aworld_cli/gateway_cli.py
+  s_87db9827db49db::t_044b8a14bf7af4 7,315-321,325-326
+  s_87db9827db49db::t_2a1df334e1e371 68-70,89-90,92,289
+aworld-cli/src/aworld_cli/commands/async_cmd.py
+  s_87db9827db49db::t_109aae7d5cebbb 1-27,30-35,41-104
+  s_87db9827db49db::t_2a1df334e1e371 28-29,36-40
+aworld-cli/src/aworld_cli/top_level_commands/gateway_cmd.py
+  s_87db9827db49db::t_2a1df334e1e371 8,55,73
+aworld-cli/src/aworld_cli/acp/server.py
+  s_87db9827db49db::t_743ff6e72fecb5 20,22,24,104,131-133,136-149,369-372,518,524,640-642,646,833,861-862,1476,1485
+tests/core/test_async_policy_gating.py
+  s_87db9827db49db::t_3f9b5889d0f9f9 426-428,459
+  s_87db9827db49db::t_f9402ad8747809 314,356,362,390,399
+  s_87db9827db49db::t_878f04139fa0ee 254-283,447,449,467-473
+  s_87db9827db49db::t_e5de184e474b1d 1-253,284-313,315-355,357-361,363-389,391-398,400-412,417-425,429-446,448,450-458,460-466,474-478
+  s_87db9827db49db::t_044b8a14bf7af4 413-416
+aworld-cli/src/aworld_cli/executors/local.py
+  s_87db9827db49db::t_144364b1bc66d7 36-42,49,212-215,237-242,270-275,278-281,283-284,1291,2012,2724
+  s_87db9827db49db::t_743ff6e72fecb5 164-177,276-277,282
+aworld/core/tool/builtin/spawn_subagent_tool.py
+  s_87db9827db49db::t_19a3207f8d1ea0 420,1001,1032-1033,1037-1044,1047-1048,1050-1055,1063-1073,1079-1088,1112,1116-1117,1136-1143,1146-1147,1150,1157-1161,1163-1165,1168,1515-1516,1536
+  s_87db9827db49db::t_2923bbe8bee3e5 1191-1192,1203,1214,1235,1240,1242,1246,1249,1299,1310,1313,1326,1335,1381,1428-1429,1439,1450,1458,1471,1473,1477,1480,1498
+  s_87db9827db49db::t_1c3d2784ff81c2 24-33,40-82,417-419,421-427,887-888,891-896,906-915,917,919-922
+  s_87db9827db49db::t_878f04139fa0ee 1034-1036
+  s_87db9827db49db::t_170c76c7bcaeda 1074-1078
+  s_87db9827db49db::t_f9402ad8747809 923-925
+aworld-cli/src/aworld_cli/protocal/http.py
+  s_87db9827db49db::t_2a1df334e1e371 117-119,330,358
+aworld-cli/src/aworld_cli/core/session_store.py
+  s_87db9827db49db::t_1fabf45fe258e3 171,182-188,210-227
+  s_87db9827db49db::t_83d65bfb086764 228
+aworld-cli/src/aworld_cli/core/markdown_agent_loader.py
+  s_87db9827db49db::t_55b125cb0df0cc 13-14,19,58-61,294-298,528-530,539
+aworld/agents/llm_agent.py
+  s_87db9827db49db::t_9551d276af7ab9 219,4060-4079,12695
+  s_87db9827db49db::t_50756f65777dcf 1269-1271,3899
+  s_87db9827db49db::t_bc36b33d522229 39-45,210-218,220-221,1194,1219-1220,1268,1272-1281,1288,1366,3873-3898,3900-3927,3932-3961,3991,4027,12375-12381,12384,12391,12806-12808
+aworld-cli/src/aworld_cli/core/agent_registry.py
+  s_87db9827db49db::t_55b125cb0df0cc 91-92,611-612,787-788
+  s_87db9827db49db::t_e3e87a92ad82ce 780
+aworld-cli/src/aworld_cli/runtime/cli.py
+  s_87db9827db49db::t_2a1df334e1e371 218,511
+  s_87db9827db49db::t_144364b1bc66d7 182-183,216-217,506-509
+aworld/runner.py
+  s_87db9827db49db::t_5336cc7a64a208 16-21,150-151,161-163,175-177,206-224
+aworld-cli/src/aworld_cli/core/command_bridge.py
+  s_87db9827db49db::t_109aae7d5cebbb 25,166-172
+aworld-cli/src/aworld_cli/top_level_commands/serve_cmd.py
+  s_87db9827db49db::t_8b28027cccdd80 6,12,73,168
+aworld/config/conf.py
+  s_87db9827db49db::t_11af75d06b2192 640-652,656
+aworld-cli/src/aworld_cli/top_level_commands/interactive_cmd.py
+  s_87db9827db49db::t_8b28027cccdd80 5,12,115
+aworld-cli/src/aworld_cli/top_level_commands/run_cmd.py
+  s_87db9827db49db::t_8b28027cccdd80 399-401,516,630
+aworld/utils/run_util.py
+  s_87db9827db49db::t_cbe86b91e08471 14-24,62-76,88
+  s_87db9827db49db::t_d8d2f66750af20 61,89-90
+  s_87db9827db49db::t_878f04139fa0ee 91
+aworld-cli/src/aworld_cli/protocal/mcp.py
+  s_87db9827db49db::t_2a1df334e1e371 39,59,247-249
+aworld_gateway/router.py
+  s_87db9827db49db::t_7b89fc503297f2 54-56,68,117-118
+  s_87db9827db49db::t_5556bb4bfa1a68 6-7,9,15,20-21,49,69-70,83,107,119-121,138-184,464,470-482,493,523-536,549,562,583
+aworld-cli/src/aworld_cli/core/tool_filter.py
+  s_87db9827db49db::t_492812d7e96f82 8,93,98-101,103-108,112
+aworld/runners/handler/tool.py
+  s_87db9827db49db::t_cbe86b91e08471 9-14,81-96,99-107
+  s_87db9827db49db::t_e3e87a92ad82ce 97-98
+  s_87db9827db49db::t_5bdbcdd43b8b19 108
+aworld_gateway/config/models.py
+  s_87db9827db49db::t_5556bb4bfa1a68 21
+aworld-cli/src/aworld_cli/top_level_commands/acp_cmd.py
+  s_87db9827db49db::t_8b28027cccdd80 6,29,87-88
+aworld-cli/src/aworld_cli/console.py
+  s_87db9827db49db::t_144364b1bc66d7 3715-3725
+  s_87db9827db49db::t_743ff6e72fecb5 2445,2451-2470,2926
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "3a5e85d9ad39c614b938347ea555a9e41366b473",
+  "prompts": {},
+  "sessions": {
+    "s_87db9827db49db": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2536c-16bb-7f62-89cd-fc91ab9f98ca",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "wuman.wyf <wuman.wyf@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_044b8a14bf7af4": 2,
+    "t_109aae7d5cebbb": 2,
+    "t_11af75d06b2192": 1,
+    "t_144364b1bc66d7": 2,
+    "t_170c76c7bcaeda": 1,
+    "t_19a3207f8d1ea0": 1,
+    "t_1c3d2784ff81c2": 1,
+    "t_1fabf45fe258e3": 2,
+    "t_2923bbe8bee3e5": 1,
+    "t_2a1df334e1e371": 2,
+    "t_3147c0b1150f41": 2,
+    "t_3f9b5889d0f9f9": 2,
+    "t_492812d7e96f82": 2,
+    "t_50756f65777dcf": 1,
+    "t_5336cc7a64a208": 1,
+    "t_5556bb4bfa1a68": 2,
+    "t_55b125cb0df0cc": 1,
+    "t_5d976bf9b78ee8": 1,
+    "t_5e3d3c9e967b10": 2,
+    "t_743ff6e72fecb5": 2,
+    "t_74c34caa606a69": 2,
+    "t_7b89fc503297f2": 2,
+    "t_878f04139fa0ee": 2,
+    "t_885d5651bc8e67": 1,
+    "t_8b28027cccdd80": 2,
+    "t_9551d276af7ab9": 2,
+    "t_bc36b33d522229": 1,
+    "t_cbe86b91e08471": 1,
+    "t_d8d2f66750af20": 1,
+    "t_e3e87a92ad82ce": 2,
+    "t_e5de184e474b1d": 2,
+    "t_f59f3045c460e9": 1,
+    "t_f9402ad8747809": 2
+  }
+}
