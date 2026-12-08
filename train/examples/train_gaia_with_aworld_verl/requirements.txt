@@ -38,7 +38,7 @@ xls2xlsx==0.2.0
 openpyxl==3.1.5  # Excel file support for pandas
 
 # Image Processing
-Pillow==11.2.1
+Pillow==13.0.0
 
 # Vector Database
 chromadb==1.0.15
