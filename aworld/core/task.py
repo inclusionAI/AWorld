@@ -90,6 +90,7 @@ class Task:
     # Task's own deadline. It prevents nested execution budgets from charging
     # the same reserve again after a bounded delegation is materialized.
     completion_reserve_applied_seconds: float = field(default=0.0, repr=False)
+    detached_lifetime: bool = field(default=False, kw_only=True)
     _deadline_monotonic: float | None = field(default=None, init=False, repr=False)
     _bound_deadline_epoch_seconds: float | None = field(default=None, init=False, repr=False)
 
@@ -137,7 +138,7 @@ class Task:
 
         The epoch is the portable control plane for serialization/continuation.
         The monotonic deadline protects a live task against clock adjustments.
-        A child task may tighten, but never extend, its parent's deadline.
+        An attached child inherits its parent's deadline as an upper bound.
         """
         self._validate_lifetime()
         now = time.time()
@@ -145,7 +146,7 @@ class Task:
         candidates = [d for d in (self.deadline_epoch_seconds, self._bound_deadline_epoch_seconds) if d is not None]
         if self.timeout is not None and self._deadline_monotonic is None:
             candidates.append(now + self.timeout)
-        if self.parent_task is not None:
+        if self.parent_task is not None and not self.detached_lifetime:
             parent_deadline = self.parent_task.bind_deadline()
             if parent_deadline is not None:
                 candidates.append(parent_deadline)
@@ -208,6 +209,7 @@ class Task:
                 self.completion_reserve_applied_seconds
             ),
             "deadline_epoch_seconds": self.deadline_epoch_seconds,
+            "detached_lifetime": self.detached_lifetime,
             "parent_task_id": self.parent_task.id if self.parent_task else None,
             "task_status": self.task_status,
             # Streaming-related fields (serializable)

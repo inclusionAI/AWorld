@@ -10,10 +10,12 @@ Supports both local and remote (OSS) storage with automatic configuration.
 import abc
 import hashlib
 import os
+from pathlib import Path
 from typing import Optional, Tuple, Any, Dict
 
 from aworld.core.context.amni.retrieval.artifacts.file import DirArtifact
 from aworld.output.artifact import ArtifactAttachment
+from aworld.output.storage.artifact_repository import LocalArtifactRepository
 
 
 class IFreedomSpaceService(abc.ABC):
@@ -226,7 +228,21 @@ class FreedomSpaceService(IFreedomSpaceService):
             str: Built freedom space path
         """
         from aworld.logs.util import logger
-        
+
+        env_config = self._context.get_config().env_config
+        repository = getattr(self._context.workspace, "repository", None)
+        if (
+            isinstance(repository, LocalArtifactRepository)
+            and not (env_config.env_type == "remote" and env_config.enabled_file_share)
+            and not (
+                env_config.working_dir_base_path or env_config.working_dir_path_template
+                or os.environ.get("WORKING_DIR_BASE_PATH")
+                or os.environ.get("WORKING_DIR_OSS_BASE_PATH")
+                or os.environ.get("WORKING_DIR_PATH_TEMPLATE")
+            )
+        ):
+            return str(Path(repository.super_path()) / "files")
+
         # Get base_path with priority order
         base_path = None
         if self._context._config and self._context._config.env_config and self._context._config.env_config.working_dir_base_path:

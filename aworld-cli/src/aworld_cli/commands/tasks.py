@@ -9,6 +9,8 @@ Subcommands:
 - /tasks follow <task-id>  Follow task output in real-time
 - /tasks cancel <task-id>  Cancel running task
 """
+import sys
+
 from rich.table import Table
 from rich.panel import Panel
 from rich.prompt import Confirm
@@ -17,6 +19,17 @@ from io import StringIO
 from rich.console import Console as RichConsole
 
 from aworld_cli.core.command_system import Command, CommandContext, register_command
+
+_DEFAULT_CONFIRM_ASK = Confirm.ask
+
+
+def command_task_manager(context: CommandContext):
+    manager = context.background_task_manager or getattr(context.runtime, "background_task_manager", None)
+    if manager is None and getattr(context.runtime, "headless", False) and context.session_id:
+        from aworld_cli.core.background_task_manager import BackgroundTaskManager
+
+        manager = BackgroundTaskManager(context.session_id, workspace_path=context.cwd)
+    return manager
 
 
 @register_command
@@ -45,7 +58,7 @@ class TasksCommand(Command):
 
     @property
     def description(self) -> str:
-        return "Manage background tasks (list, status, follow, cancel)"
+        return "Manage background tasks (list, status, follow, cancel, steer, resume)"
 
     @property
     def command_type(self) -> str:
@@ -62,27 +75,44 @@ class TasksCommand(Command):
             Formatted output based on subcommand
         """
         # Get task manager
-        task_manager = context.background_task_manager
+        task_manager = command_task_manager(context)
         if not task_manager:
             return "[red]Error: Background task manager not available[/red]"
+        headless = getattr(context.runtime, "headless", False)
 
         # Parse subcommand
         args = context.user_args.strip().split(maxsplit=1)
 
         if not args or args[0] == "list":
+            if headless:
+                return "\n".join(
+                    f"{task.task_id} · {task.status} · {task.task_content[:100]}"
+                    for task in task_manager.list_tasks()
+                ) or "No background tasks found."
             return await self._list_tasks(task_manager)
         elif args[0] == "status":
             if len(args) < 2:
                 return "[yellow]Usage: /tasks status <task-id>[/yellow]\n[dim]Example: /tasks status task-001[/dim]"
-            return await self._show_status(args[1], task_manager)
+            return await self._show_status(args[1], task_manager, headless=headless)
         elif args[0] == "follow":
+            if headless:
+                return "Use /tasks status <task-id> to view task progress."
             if len(args) < 2:
                 return "[yellow]Usage: /tasks follow <task-id>[/yellow]\n[dim]Example: /tasks follow task-001[/dim]"
             return await self._follow_task(args[1], task_manager)
         elif args[0] == "cancel":
-            if len(args) < 2:
-                return "[yellow]Usage: /tasks cancel <task-id>[/yellow]\n[dim]Example: /tasks cancel task-001[/dim]"
-            return await self._cancel_task(args[1], task_manager)
+            options = args[1].split() if len(args) == 2 else []
+            task_ids = [item for item in options if item not in {"--yes", "-y"}]
+            if len(task_ids) != 1:
+                return "[yellow]Usage: /tasks cancel <task-id> [--yes][/yellow]"
+            return await self._cancel_task(
+                task_ids[0], task_manager, yes=headless or any(item in {"--yes", "-y"} for item in options),
+            )
+        elif args[0] in {"resume", "steer"}:
+            return await self._control_task(
+                args[0], args[1] if len(args) == 2 else "", task_manager,
+                resume_task=getattr(context.runtime, "resume_background_subtask", None),
+            )
         else:
             return self._help_text()
 
@@ -109,7 +139,7 @@ class TasksCommand(Command):
             padding=(0, 1),
             collapse_padding=False
         )
-        table.add_column("ID", style="cyan", no_wrap=True, width=10)
+        table.add_column("ID", style="cyan", overflow="fold", min_width=10)
         table.add_column("Status", style="bold", no_wrap=True, width=12)
         table.add_column("Time", style="dim", no_wrap=True, width=10)
         table.add_column("Task", style="white", width=50)
@@ -124,6 +154,7 @@ class TasksCommand(Command):
                 "failed": ("✗", "red"),
                 "cancelled": ("◼", "dim"),
                 "interrupted": ("⏸", "yellow"),
+                "paused": ("⏸", "yellow"),
                 "timeout": ("⏱", "magenta"),
             }
             icon, color = status_icons.get(task.status, ("?", "white"))
@@ -179,6 +210,8 @@ class TasksCommand(Command):
             summary_parts.append(f"[magenta]⏱ {stats['timeout']} timeout[/magenta]")
         if stats['interrupted'] > 0:
             summary_parts.append(f"[yellow]⏸ {stats['interrupted']} interrupted[/yellow]")
+        if stats.get("paused", 0) > 0:
+            summary_parts.append(f"[yellow]⏸ {stats['paused']} paused[/yellow]")
         if stats['pending'] > 0:
             summary_parts.append(f"[yellow]⏳ {stats['pending']} pending[/yellow]")
         if stats['cancelled'] > 0:
@@ -194,7 +227,7 @@ class TasksCommand(Command):
 
         return buffer.getvalue()
 
-    async def _show_status(self, task_id: str, task_manager) -> str:
+    async def _show_status(self, task_id: str, task_manager, *, headless: bool = False) -> str:
         """
         Show detailed task status.
 
@@ -227,6 +260,7 @@ class TasksCommand(Command):
             "failed": "❌",
             "cancelled": "🚫",
             "interrupted": "⏸️",
+            "paused": "⏸️",
             "timeout": "⏱️",
         }.get(task.status, "❓")
 
@@ -241,6 +275,8 @@ class TasksCommand(Command):
         # Add output file path
         if task.output_file:
             lines.append(f"[bold]Output File:[/bold] [cyan]{task.output_file}[/cyan]")
+        if task.checkpoint_version is not None:
+            lines.append(f"[bold]Checkpoint:[/bold] {task.checkpoint_version}")
 
         if task.started_at:
             lines.append(f"[bold]Started:[/bold] {task.started_at.strftime('%Y-%m-%d %H:%M:%S')}")
@@ -268,6 +304,9 @@ class TasksCommand(Command):
         # Add error if failed
         if task.status in {"failed", "cancelled", "interrupted", "timeout"} and task.error:
             lines.append(f"\n[bold red]Error:[/bold red]\n{task.error}")
+
+        if headless:
+            return "\n".join(lines)
 
         # Render panel to string
         buffer = StringIO()
@@ -337,6 +376,7 @@ class TasksCommand(Command):
 
                 # Short sleep for responsive Ctrl+C (100ms)
                 await asyncio.sleep(0.1)
+                task = task_manager.get_task(task_id) or task
 
             # Task completed
             console.print(f"\n[bold green]✅ Task completed:[/bold green] {task.status}")
@@ -361,7 +401,28 @@ class TasksCommand(Command):
             console.print(f"[dim]Task is still running. Check: /tasks status {task_id}[/dim]")
             return ""
 
-    async def _cancel_task(self, task_id: str, task_manager) -> str:
+    async def _control_task(self, action: str, arguments: str, task_manager, *, resume_task=None) -> str:
+        parts = arguments.split(maxsplit=1)
+        task_id = parts[0] if parts else ""
+        directive = parts[1].strip() if len(parts) == 2 else ""
+        try:
+            if action == "resume":
+                if not task_id:
+                    return "Usage: /tasks resume <task-id> [directive]"
+                resume = resume_task or task_manager.resume_task
+                await resume(task_id, directive or None)
+                return f"Resumed background subagent task {task_id}."
+            from .steer_cmd import parse_steering_directive
+
+            strategy, directive = parse_steering_directive(directive)
+            if not task_id or not directive:
+                return "Usage: /tasks steer <task-id> [--interrupt] <directive>"
+            await task_manager.steer_task(task_id, directive, strategy=strategy)
+            return f"Steered background subagent task {task_id}."
+        except ValueError as exc:
+            return str(exc)
+
+    async def _cancel_task(self, task_id: str, task_manager, *, yes: bool = False) -> str:
         """
         Cancel running task with confirmation.
 
@@ -377,7 +438,7 @@ class TasksCommand(Command):
         if not task:
             return f"[red]Task not found:[/red] {task_id}\n[dim]Use /tasks list to see available tasks[/dim]"
 
-        if task.status != "running":
+        if task.status not in {"pending", "running"}:
             return f"[yellow]Task is not running[/yellow] (status: {task.status})\n[dim]Only running tasks can be cancelled[/dim]"
 
         # Show confirmation
@@ -388,7 +449,9 @@ class TasksCommand(Command):
             f"Status: {task.status}"
         )
 
-        if not Confirm.ask(confirm_msg, default=False):
+        if not yes and (sys.stdin.isatty() or Confirm.ask != _DEFAULT_CONFIRM_ASK) and not Confirm.ask(
+            confirm_msg, default=False,
+        ):
             return "[dim]Cancellation aborted.[/dim]"
 
         # Cancel task
@@ -412,7 +475,9 @@ class TasksCommand(Command):
   /tasks list              List all background tasks
   /tasks status <task-id>  Show detailed task status and progress
   /tasks follow <task-id>  Follow task output in real-time (Ctrl+C to stop)
-  /tasks cancel <task-id>  Cancel a running task
+  /tasks cancel <task-id> [--yes]  Cancel a running task
+  /tasks resume <task-id> [directive]  Resume from a checkpoint
+  /tasks steer <task-id> [--interrupt] <directive>  Steer a background subagent
 
 [bold]Examples:[/bold]
   [dim]# List all tasks[/dim]

@@ -3,11 +3,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 
+from aworld_cli.commands.async_cmd import cli_async_mode, register_async_options
 from aworld_cli.runtime_bootstrap import RuntimeBootstrapError, bootstrap_runtime
 from aworld_cli.top_level_commands.invocation import parse_command_invocation_args
 
 
 def _register_serve_options(parser: argparse.ArgumentParser) -> None:
+    register_async_options(parser)
     parser.add_argument(
         "--http",
         action="store_true",
@@ -68,6 +70,7 @@ def _build_serve_parser() -> argparse.ArgumentParser:
 
 def _build_serve_invocation_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(add_help=False)
+    register_async_options(parser)
     parser.add_argument("--env-file", default=".env")
     parser.add_argument("--remote-backend", action="append")
     parser.add_argument("--agent-dir", action="append")
@@ -162,6 +165,7 @@ class ServeTopLevelCommand:
                 remote_backends=invocation_args.remote_backend,
                 local_dirs=_resolve_agent_dirs(invocation_args.agent_dir),
                 agent_files=invocation_args.agent_file,
+                cli_mode=cli_async_mode(invocation_args),
             )
         )
         return 0

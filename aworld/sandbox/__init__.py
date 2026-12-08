@@ -4,6 +4,14 @@ from aworld.sandbox.base import BaseSandbox
 from aworld.sandbox.models import SandboxEnvType
 from aworld.sandbox.implementations import DockerSandbox, Sandbox
 from aworld.sandbox.builder import SandboxBuilder
+from aworld.sandbox.lease import (
+    AttachableSandboxProvider,
+    SandboxAttachRegistry,
+    SandboxLease,
+    SandboxLeaseBusyError,
+    SandboxLeaseManager,
+    attach_sandbox,
+)
 
 DefaultSandbox = Sandbox
 
@@ -54,4 +62,10 @@ __all__ = [
     "SandboxEnvType",
     "create_sandbox",
     "SandboxBuilder",
+    "SandboxLease",
+    "SandboxLeaseBusyError",
+    "SandboxLeaseManager",
+    "AttachableSandboxProvider",
+    "SandboxAttachRegistry",
+    "attach_sandbox",
 ]

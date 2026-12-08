@@ -19,7 +19,6 @@ from aworld.sandbox.execution_boundary import (
     resolve_tool_execution_boundary,
 )
 from aworld.sandbox.run.mcp_servers import McpServers
-from aworld.sandbox.runtime import SandboxManager
 from aworld.utils.common import sync_exec
 from aworld.sandbox.utils.util import is_url, is_remote_url
 
@@ -1303,32 +1302,13 @@ class Sandbox(BaseSandbox, SandboxApi):
 
         return result_config if result_config["mcpServers"] else None
 
-    async def remove(self) -> None:
+    async def remove(self) -> bool:
         """Remove sandbox."""
-        await self._remove_sandbox(
+        return await self._remove_sandbox(
             sandbox_id=self.sandbox_id,
             metadata=self._metadata,
             env_type=self._env_type
         )
-
-    async def cleanup(self) -> None:
-        """Clean up Sandbox resources, including MCP server connections.
-        '[sandbox cleanup] start' is logged inside _cleanup_impl (on worker thread when sandbox_id set) so TID matches list_tools/call_tool.
-        """
-        try:
-            if hasattr(self, '_mcpservers') and self._mcpservers:
-                await self._mcpservers.cleanup()
-                logger.debug(f"Cleaned up MCP servers for sandbox {self.sandbox_id}")
-        except Exception as e:
-            logger.warning(f"Failed to cleanup MCP servers: {e}")
-        finally:
-            SandboxManager.get_instance().unregister_sandbox(self.sandbox_id)
-
-        # Call the original remove method
-        try:
-            await self.remove()
-        except Exception as e:
-            logger.warning(f"Failed to remove sandbox: {e}")
 
     def get_skill_list(self) -> Optional[Any]:
         """Get the skill configurations.

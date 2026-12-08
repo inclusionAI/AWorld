@@ -10,10 +10,13 @@ import importlib.util
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 
+import yaml
+
 from aworld.sandbox import Sandbox
 from aworld.utils.skill_loader import extract_front_matter
 from aworld.agents.llm_agent import Agent
 from aworld.core.agent.swarm import Swarm
+from aworld.core.async_policy import parse_strict_tri_state_bool
 from aworld.config import AgentConfig, ModelConfig
 from aworld.logs.util import logger
 from aworld.mcp_client.utils import extract_mcp_servers_from_config
@@ -52,6 +55,10 @@ def _extract_front_matter_with_multiline_json(content_lines: List[str]) -> Tuple
             value = value.strip()
             
             # Check if this is a multiline JSON object (starts with { or [)
+            if key in {"enable_async", "enable_subagent"}:
+                front_matter[key] = yaml.safe_load(value)
+                i += 1
+                continue
             if value.startswith("{") or value.startswith("["):
                 # First, check if the value is already a complete JSON on a single line
                 brace_count = value.count("{") - value.count("}")
@@ -284,6 +291,11 @@ def parse_markdown_agent(md_file_path: Path) -> Optional[LocalAgent]:
         if not agent_name:
             logger.warning(f"⚠️ Markdown file {md_file_path} missing 'name' in front matter, skipping")
             return None
+
+        enable_async = parse_strict_tri_state_bool(front_matter.get("enable_async"), "enable_async")
+        enable_subagent = parse_strict_tri_state_bool(
+            front_matter.get("enable_subagent"), "enable_subagent"
+        )
         
         # Get description
         description = front_matter.get("description") or front_matter.get("desc", "")
@@ -513,7 +525,9 @@ def parse_markdown_agent(md_file_path: Path) -> Optional[LocalAgent]:
                 mcp_servers=mcp_servers if mcp_servers else None,
                 mcp_config=mcp_config,
                 sandbox=sandbox,
-                ptc_tools=ptc_tools if ptc_tools else []
+                ptc_tools=ptc_tools if ptc_tools else [],
+                enable_async=enable_async,
+                enable_subagent=enable_subagent is True,
             )
             return Swarm(agent)
         
@@ -522,6 +536,7 @@ def parse_markdown_agent(md_file_path: Path) -> Optional[LocalAgent]:
             name=agent_name,
             desc=description,
             swarm=build_swarm,
+            enable_async=enable_async,
             metadata={
                 "source": "markdown",
                 "file_path": str(md_file_path),

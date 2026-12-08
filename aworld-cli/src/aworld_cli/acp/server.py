@@ -6,19 +6,27 @@ import io
 import json
 import os
 import sys
+from inspect import Parameter, isawaitable, signature
 from pathlib import Path
 from typing import Any
 
 from rich.console import Console
+from aworld.core.async_subtask import SubTaskRegistry
+from aworld.core.common import TaskStatusValue
+from aworld.core.context.session_resume import finalize_interrupted_run
 from aworld.logs.util import logger
 
 from aworld.models.model_response import ModelResponse
 from aworld.output.base import MessageOutput
 from aworld.runner import Runners
+from aworld.utils.runtime_state import runtime_state_path
 
 from .bootstrap import bootstrap_acp_plugins
+from ..commands.async_cmd import is_async_session_command
 from ..core.command_bridge import CommandBridge
+from ..core.session_store import CliSessionStore, default_session_store_root
 from ..core.tool_filter import temporary_tool_filter
+from ..executors.local import resolve_local_async_policy
 from .cron_bridge import AcpCronBridge
 from .errors import (
     AWORLD_ACP_APPROVAL_UNSUPPORTED,
@@ -39,7 +47,9 @@ from .protocol import decode_jsonrpc_line, encode_jsonrpc_message
 from .runtime_adapter import adapt_output_to_runtime_events
 from .session_runtime import apply_requested_mcp_servers
 from .session_store import AcpSessionRecord, AcpSessionStore
-from ..steering import SessionSteeringRuntime, SteeringCoordinator, STEERING_CAPTURED_ACK
+from ..steering import (
+    SessionSteeringRuntime, SteeringCoordinator, SteeringStrategy, STEERING_CAPTURED_ACK,
+)
 from ..steering.observability import (
     log_applied_steering_event,
     log_queued_steering_event,
@@ -98,6 +108,7 @@ class AcpExecutorOutputBridge:
         bootstrap_func: Any | None = None,
         plugin_runtime_cls: Any | None = None,
         bootstrap_base_dir: Path | None = None,
+        cli_mode: str | None = None,
     ) -> None:
         if registry_cls is None:
             from aworld_cli.core.agent_registry import LocalAgentRegistry
@@ -123,8 +134,37 @@ class AcpExecutorOutputBridge:
         self._loaded_agent_dirs: set[str] = set()
         self._agent_load_lock = asyncio.Lock()
         self._bootstrap = bootstrap_func(bootstrap_base_dir or Path.cwd())
-        self._steering = SteeringCoordinator()
+        self._steering_by_workspace: dict[Path, SteeringCoordinator] = {}
+        self._cli_async_mode = cli_mode
+        self._session_async_modes: dict[str, str] = {}
+        self._async_session_store = CliSessionStore()
+        self._wakeup_output = None
         self._emit_bootstrap_warnings()
+
+    def set_wakeup_output(self, callback) -> None:
+        self._wakeup_output = callback
+
+    def _steering_for_record(self, record: AcpSessionRecord) -> SteeringCoordinator:
+        workspace = Path(record.cwd).expanduser().resolve()
+        steering = self._steering_by_workspace.get(workspace)
+        if steering is None:
+            steering = SteeringCoordinator(workspace_path=workspace)
+            self._steering_by_workspace[workspace] = steering
+        return steering
+
+    def set_session_async_mode(self, session_id: str, mode: str) -> None:
+        self._session_async_modes[session_id] = mode
+
+    async def resolve_session_async_policy(self, session_id: str):
+        agent = await self._resolve_agent()
+        swarm = await self._get_swarm_with_context_fallback(agent) if agent else None
+        override = self._session_async_modes.get(session_id)
+        return resolve_local_async_policy(
+            swarm,
+            cli_mode=None if override is not None else self._cli_async_mode,
+            session_mode=override or self._async_session_store.get_async_mode(session_id),
+            agent_enable_async=getattr(agent, "enable_async", None),
+        )
 
     async def stream_outputs(
         self,
@@ -133,9 +173,14 @@ class AcpExecutorOutputBridge:
         prompt_text: str,
         allowed_tools: list[str] | None = None,
     ):
+        steering = self._steering_for_record(record)
         executor = None
+        cancelled = False
         restore_sandbox_state = lambda: None
+        registry = SubTaskRegistry.for_workspace(record.cwd)
+        stack = contextlib.AsyncExitStack()
         try:
+            await stack.enter_async_context(registry.parent_turn(record.aworld_session_id))
             agent = await self._resolve_agent()
             if agent is None:
                 raise ValueError(
@@ -148,6 +193,29 @@ class AcpExecutorOutputBridge:
                 record=record,
             )
             swarm = getattr(executor, "swarm", None)
+            resolve_policy = getattr(executor, "resolve_session_async_policy", None)
+            if callable(resolve_policy) and callable(getattr(executor, "run_subtask_wakeup", None)):
+                policy = await resolve_policy(record.aworld_session_id)
+
+                async def wakeup(session_id, envelopes):
+                    wakeup_executor, restore = await self._create_executor(agent=agent, record=record)
+
+                    async def emit(answer):
+                        if self._wakeup_output is not None:
+                            result = self._wakeup_output(record.acp_session_id, answer)
+                            if isawaitable(result):
+                                await result
+
+                    try:
+                        with temporary_tool_filter(wakeup_executor.swarm, allowed_tools):
+                            await wakeup_executor.run_subtask_wakeup(session_id, envelopes, on_answer=emit)
+                    finally:
+                        restore()
+
+                registry.register_wakeup_handler(
+                    record.aworld_session_id, wakeup,
+                    enabled=policy.enabled and policy.enable_wakeup_merge and not policy.one_shot_host,
+                )
             with temporary_tool_filter(swarm, allowed_tools):
                 current_prompt = prompt_text
                 while True:
@@ -157,58 +225,108 @@ class AcpExecutorOutputBridge:
                     )
                     task_id = self._task_id(task, fallback=f"acp-{record.aworld_session_id}")
                     executor.context = getattr(task, "context", None)
-                    self._steering.begin_task(record.aworld_session_id, task_id)
+                    steering.bind_active_task(record.aworld_session_id, task_id, task)
                     outputs = Runners.streamed_run_task(task=task)
+                    if hasattr(outputs, "cancel_run_impl_task_on_cleanup"):
+                        outputs.cancel_run_impl_task_on_cleanup = False
                     chunks: list[str] = []
                     saw_chunk_output = False
                     paused = False
 
-                    async for output in outputs.stream_events():
-                        output_type = self._output_type(output)
-                        if output_type == "chunk":
-                            raw_chunk = getattr(output, "data", None)
-                            tool_calls = getattr(raw_chunk, "tool_calls", None) or []
-                            if tool_calls and await self._should_pause_for_queued_steering_checkpoint(
-                                executor=executor,
-                                task_id=task_id,
-                                checkpoint="before_tool_call",
-                                current_tool=self._tool_name_from_call(tool_calls[0]),
-                                partial_answer="".join(chunks).strip(),
-                            ):
-                                paused = True
-                                break
+                    try:
+                        async with contextlib.aclosing(outputs.stream_events()) as events:
+                            async for output in events:
+                                output_type = self._output_type(output)
+                                if output_type == "chunk":
+                                    raw_chunk = getattr(output, "data", None)
+                                    tool_calls = getattr(raw_chunk, "tool_calls", None) or []
+                                    if tool_calls and await self._should_pause_for_queued_steering_checkpoint(
+                                        executor=executor,
+                                        task_id=task_id,
+                                        checkpoint="before_tool_call",
+                                        current_tool=self._tool_name_from_call(tool_calls[0]),
+                                        partial_answer="".join(chunks).strip(),
+                                    ):
+                                        paused = True
+                                        break
 
-                        chunk = self._extract_visible_text(output)
-                        if output_type == "message" and saw_chunk_output:
-                            chunk = ""
-                        if output_type == "chunk":
-                            saw_chunk_output = True
-                        if chunk:
-                            chunks.append(chunk)
+                                chunk = self._extract_visible_text(output)
+                                if output_type == "message" and saw_chunk_output:
+                                    chunk = ""
+                                if output_type == "chunk":
+                                    saw_chunk_output = True
+                                if chunk:
+                                    chunks.append(chunk)
 
-                        yield output
+                                yield output
 
-                        if output_type == "message" and await self._should_pause_for_queued_steering_checkpoint(
-                            executor=executor,
-                            task_id=task_id,
-                            checkpoint="after_message_output",
-                            current_tool=self._tool_name_from_output(output),
-                            partial_answer="".join(chunks).strip(),
+                                if output_type == "message" and await self._should_pause_for_queued_steering_checkpoint(
+                                    executor=executor,
+                                    task_id=task_id,
+                                    checkpoint="after_message_output",
+                                    current_tool=self._tool_name_from_output(output),
+                                    partial_answer="".join(chunks).strip(),
+                                ):
+                                    paused = True
+                                    break
+
+                                if output_type == "tool_call_result" and await self._should_pause_for_queued_steering_checkpoint(
+                                    executor=executor,
+                                    task_id=task_id,
+                                    checkpoint="after_tool_result",
+                                    current_tool=getattr(output, "tool_name", None),
+                                    partial_answer="".join(chunks).strip(),
+                                ):
+                                    paused = True
+                                    break
+
+                        if asyncio.current_task().cancelling():
+                            raise asyncio.CancelledError
+                        producer = getattr(outputs, "_run_impl_task", None)
+                        if (
+                            not paused and isinstance(producer, asyncio.Task)
+                            and getattr(task, "task_status", None) != TaskStatusValue.INTERRUPTED
                         ):
-                            paused = True
-                            break
+                            await asyncio.shield(producer)
+                        paused = paused or (
+                            getattr(task, "task_status", None) == TaskStatusValue.INTERRUPTED
+                            and steering.snapshot(record.aworld_session_id).get("interrupt_requested")
+                        )
+                        persist_turn = getattr(executor, "_persist_session_turn", None)
+                        partial_answer = "".join(chunks).strip()
+                        if paused:
+                            await finalize_interrupted_run(task, outputs, reason="acp_hard_steer")
+                            if callable(persist_turn):
+                                await persist_turn(
+                                    task, prompt=current_prompt, answer=partial_answer,
+                                    record_transcript=False,
+                                )
+                        else:
+                            if isinstance(producer, asyncio.Task) and not producer.done():
+                                await asyncio.shield(producer)
+                            if callable(persist_turn) and getattr(outputs, "is_complete", True):
+                                response_getter = getattr(outputs, "response", None)
+                                response = response_getter() if callable(response_getter) else None
+                                answer = getattr(response, "answer", None)
+                                answer = getattr(answer, "content", answer)
+                                await persist_turn(
+                                    task, prompt=current_prompt, answer=str(answer or partial_answer).strip(),
+                                )
+                    except (asyncio.CancelledError, GeneratorExit):
+                        cancelled = True
+                        await asyncio.shield(self._finalize_cancelled_stream(
+                            executor=executor, task=task, outputs=outputs,
+                            prompt=current_prompt, partial_answer="".join(chunks).strip(),
+                        ))
+                        raise
+                    except Exception:
+                        producer = getattr(outputs, "_run_impl_task", None)
+                        if isinstance(producer, asyncio.Task) and not producer.done():
+                            producer.cancel()
+                            await asyncio.gather(producer, return_exceptions=True)
+                        raise
 
-                        if output_type == "tool_call_result" and await self._should_pause_for_queued_steering_checkpoint(
-                            executor=executor,
-                            task_id=task_id,
-                            checkpoint="after_tool_result",
-                            current_tool=getattr(output, "tool_name", None),
-                            partial_answer="".join(chunks).strip(),
-                        ):
-                            paused = True
-                            break
-
-                    follow_up_prompt, drained_items, _interrupt_requested = self._steering.consume_terminal_fallback(
+                    follow_up_prompt, drained_items, _interrupt_requested = steering.consume_terminal_fallback(
                         record.aworld_session_id
                     )
                     if not follow_up_prompt:
@@ -223,17 +341,27 @@ class AcpExecutorOutputBridge:
                         checkpoint="acp_follow_up",
                     )
                     current_prompt = follow_up_prompt
-                    if not paused:
-                        continue
         finally:
-            self._steering.end_task(record.aworld_session_id, clear_pending=True)
-            if executor is not None:
-                cleanup = getattr(executor, "cleanup_resources", None)
-                if callable(cleanup):
-                    cleanup_result = cleanup()
-                    if asyncio.iscoroutine(cleanup_result):
-                        await cleanup_result
-            restore_sandbox_state()
+            try:
+                steering.end_task(record.aworld_session_id, clear_pending=cancelled)
+                if executor is not None:
+                    cleanup = getattr(executor, "cleanup_resources", None)
+                    if callable(cleanup):
+                        cleanup_result = cleanup()
+                        if asyncio.iscoroutine(cleanup_result):
+                            await cleanup_result
+            finally:
+                try:
+                    restore_sandbox_state()
+                finally:
+                    await stack.aclose()
+
+    @staticmethod
+    async def _finalize_cancelled_stream(*, executor, task, outputs, prompt, partial_answer) -> None:
+        await finalize_interrupted_run(task, outputs, reason="acp_cancelled")
+        persist_turn = getattr(executor, "_persist_session_turn", None)
+        if callable(persist_turn):
+            await persist_turn(task, prompt=prompt, answer=partial_answer, record_transcript=False)
 
     async def _resolve_agent(self) -> Any | None:
         await self._load_agents_from_bootstrap()
@@ -330,9 +458,12 @@ class AcpExecutorOutputBridge:
             swarm,
             record.requested_mcp_servers,
         )
+        context_config = getattr(agent, "context_config", None)
+        if callable(getattr(context_config, "model_copy", None)):
+            context_config = context_config.model_copy(deep=True)
         executor = self._executor_cls(
             swarm=swarm,
-            context_config=getattr(agent, "context_config", None),
+            context_config=context_config,
             console=Console(file=sys.stderr, force_terminal=False, color_system=None),
             session_id=record.aworld_session_id,
             hooks=getattr(agent, "hooks", None),
@@ -342,9 +473,15 @@ class AcpExecutorOutputBridge:
         executor._base_runtime = SessionSteeringRuntime(
             workspace_path=record.cwd,
             base_runtime=plugin_runtime,
-            steering=self._steering,
+            steering=self._steering_for_record(record),
         )
         executor._allow_session_steering_checkpoints = True
+        executor._cli_async_mode = self._cli_async_mode
+        executor._agent_enable_async = getattr(agent, "enable_async", None)
+        executor._session_async_modes = self._session_async_modes
+        executor._async_session_store = self._async_session_store
+        executor._resume_session_store = CliSessionStore(root=record.cwd)
+        executor._session_mode = "acp"
         return executor, restore_sandbox_state
 
     def _build_plugin_runtime(self, record: AcpSessionRecord) -> Any | None:
@@ -381,11 +518,12 @@ class AcpExecutorOutputBridge:
             )
             return await agent.get_swarm(temp_context)
 
-    def queue_steering(self, *, record: AcpSessionRecord, text: str) -> str:
-        self._steering.begin_task(record.aworld_session_id, f"acp-{record.aworld_session_id}")
-        item = self._steering.enqueue_text(record.aworld_session_id, text)
-        self._steering.request_interrupt(record.aworld_session_id)
-        snapshot = self._steering.snapshot(record.aworld_session_id)
+    def queue_steering(
+        self, *, record: AcpSessionRecord, text: str, strategy: SteeringStrategy = "enqueue",
+    ) -> str:
+        steering = self._steering_for_record(record)
+        item = steering.enqueue_text(record.aworld_session_id, text, strategy=strategy)
+        snapshot = steering.snapshot(record.aworld_session_id)
         log_queued_steering_event(
             workspace_path=record.cwd,
             session_id=record.aworld_session_id,
@@ -400,9 +538,9 @@ class AcpExecutorOutputBridge:
         record: AcpSessionRecord,
         text: str,
     ) -> tuple[str, list[object]]:
-        self._steering.begin_task(record.aworld_session_id, f"acp-{record.aworld_session_id}")
-        self._steering.enqueue_text(record.aworld_session_id, text)
-        follow_up_prompt, drained_items, _interrupt_requested = self._steering.consume_terminal_fallback(
+        steering = self._steering_for_record(record)
+        steering.enqueue_text(record.aworld_session_id, text)
+        follow_up_prompt, drained_items, _interrupt_requested = steering.consume_terminal_fallback(
             record.aworld_session_id
         )
         if not follow_up_prompt:
@@ -490,12 +628,15 @@ class AcpStdioServer:
         *,
         output_bridge: Any | None = None,
         command_bridge: Any | None = None,
+        cli_mode: str | None = None,
     ) -> None:
-        self._session_store = AcpSessionStore()
+        self._session_store = AcpSessionStore(runtime_state_path(
+            "sessions", "acp", default=default_session_store_root() / ".aworld" / "sessions" / "acp",
+        ))
         self._turns = TurnController()
         self._state_by_session: dict[str, dict[str, Any]] = {}
         self._write_lock = asyncio.Lock()
-        self._output_bridge = output_bridge or AcpExecutorOutputBridge()
+        self._output_bridge = output_bridge or AcpExecutorOutputBridge(cli_mode=cli_mode)
         self._command_bridge = command_bridge or CommandBridge()
         self._cron_runtime_lock = asyncio.Lock()
         self._cron_runtime_started = False
@@ -507,6 +648,15 @@ class AcpStdioServer:
         self._installed_notification_sink = None
         self._installed_progress_sink = None
         self._session_update_method = "sessionUpdate"
+        set_wakeup_output = getattr(self._output_bridge, "set_wakeup_output", None)
+        if callable(set_wakeup_output):
+            set_wakeup_output(self._emit_subtask_wakeup)
+
+    async def _emit_subtask_wakeup(self, session_id: str, answer: str) -> None:
+        if answer:
+            await self._write_session_update_for_session(
+                session_id, {"sessionUpdate": "agent_message_chunk", "content": {"text": answer}},
+            )
 
     async def run(self) -> int:
         pending_requests: set[asyncio.Task[Any]] = set()
@@ -596,6 +746,9 @@ class AcpStdioServer:
                     )
                 ),
             )
+        if session_id not in self._state_by_session:
+            self._state_by_session[session_id] = {}
+            self._cron_bridge.register_session(session_id)
 
         try:
             prompt_text = self._normalize_prompt_text(params.get("prompt"))
@@ -611,13 +764,35 @@ class AcpStdioServer:
         await self._ensure_cron_runtime_started()
 
         resume_paused = self._turns.is_paused(session_id)
+        async_command = is_async_session_command(prompt_text)
+        background_cancel = prompt_text.split()[:2] == ["/tasks", "cancel"]
+        session_command = async_command or background_cancel
+        raw_strategy = params.get("steeringStrategy") or params.get("strategy")
+        strategy: SteeringStrategy = "interrupt" if raw_strategy == "interrupt" else "enqueue"
+        queue_steering = getattr(self._output_bridge, "queue_steering", None)
+
+        def queue_prompt(text: str) -> None:
+            try:
+                parameters = signature(queue_steering).parameters.values()
+            except (TypeError, ValueError):
+                parameters = ()
+            accepts_strategy = any(
+                param.kind == Parameter.VAR_KEYWORD
+                or (param.name == "strategy" and param.kind != Parameter.POSITIONAL_ONLY)
+                for param in parameters
+            )
+            if accepts_strategy:
+                queue_steering(record=record, text=text, strategy=strategy)
+            else:
+                queue_steering(record=record, text=text)
 
         if (
             not resume_paused
+            and not session_command
             and self._turns.has_active_turn(session_id)
-            and hasattr(self._output_bridge, "queue_steering")
+            and callable(queue_steering)
         ):
-            self._output_bridge.queue_steering(record=record, text=prompt_text)
+            queue_prompt(prompt_text)
             return self._response(request_id, {"status": "queued"})
 
         async def _run_streaming_prompt(
@@ -639,8 +814,10 @@ class AcpStdioServer:
                 if allowed_tools is not None:
                     stream_kwargs["allowed_tools"] = allowed_tools
 
+                stream = self._output_bridge.stream_outputs(**stream_kwargs)
+                close_stream = getattr(stream, "aclose", None)
                 try:
-                    async for output in self._output_bridge.stream_outputs(**stream_kwargs):
+                    async for output in stream:
                         events = self._normalize_runtime_events(state, output)
                         for event in events:
                             if event.get("event_type") == "turn_error":
@@ -656,6 +833,8 @@ class AcpStdioServer:
                                         code=event_code,
                                         message=str(event["message"]),
                                     )
+                                    if callable(close_stream):
+                                        await close_stream()
                                     self._turns.pause_turn(session_id)
                                     await self._emit_pause_notice(session_id, code=event_code)
                                     return
@@ -716,6 +895,9 @@ class AcpStdioServer:
                         await self._emit_pause_notice(session_id, code=detail.code)
                         return
                     raise
+                finally:
+                    if callable(close_stream):
+                        await close_stream()
 
             try:
                 if resume_paused:
@@ -723,11 +905,8 @@ class AcpStdioServer:
                 else:
                     task = await self._turns.start_turn(session_id, _run_turn())
             except AcpBusyError:
-                if hasattr(self._output_bridge, "queue_steering"):
-                    self._output_bridge.queue_steering(
-                        record=record,
-                        text=executed_prompt_text,
-                    )
+                if callable(queue_steering):
+                    queue_prompt(executed_prompt_text)
                     return self._response(request_id, {"status": "queued"})
                 return self._error(
                     request_id,
@@ -800,7 +979,7 @@ class AcpStdioServer:
                 )
             return self._response(request_id, {"status": "completed"})
 
-        if resume_paused:
+        if resume_paused and not session_command:
             resume_prompt = self._prepare_paused_resume_prompt(
                 record=record,
                 steering_text=prompt_text,
@@ -828,8 +1007,8 @@ class AcpStdioServer:
         command_result = await self._command_bridge.execute(
             text=prompt_text,
             cwd=record.cwd,
-            session_id=session_id,
-            runtime=self,
+            session_id=record.aworld_session_id if session_command else session_id,
+            runtime=self._output_bridge if async_command else self,
             prompt_executor=_execute_prompt_command,
         )
         if command_result.handled:
@@ -862,7 +1041,10 @@ class AcpStdioServer:
                 ),
             )
 
+        active_task = self._turns.active_task(session_id)
         result = await self._turns.cancel_turn(session_id)
+        if result == "cancelled" and active_task is not None:
+            await asyncio.wait({active_task}, timeout=2.0)
         return self._response(request_id, {"ok": True, "status": result})
 
     def _normalize_prompt_text(self, prompt: Any) -> str:
@@ -1443,7 +1625,7 @@ class AcpStdioServer:
         return _ERROR_DETAIL_MESSAGES.get(code, code)
 
 
-async def run_stdio_server() -> int:
+async def run_stdio_server(*, cli_mode: str | None = None) -> int:
     _bootstrap_acp_memory()
 
     output_bridge = None
@@ -1452,5 +1634,5 @@ async def run_stdio_server() -> int:
 
         output_bridge = DeterministicSelfTestOutputBridge()
 
-    server = AcpStdioServer(output_bridge=output_bridge)
+    server = AcpStdioServer(output_bridge=output_bridge, cli_mode=cli_mode)
     return await server.run()

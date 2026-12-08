@@ -396,6 +396,9 @@ def _write_self_evolve_task_response(
 
 
 def _register_run_options(parser: argparse.ArgumentParser) -> None:
+    from aworld_cli.commands.async_cmd import register_async_options
+
+    register_async_options(parser)
     parser.add_argument("--task", type=str, required=True)
     parser.add_argument("--model", type=str)
     parser.add_argument("--agent", type=str)
@@ -510,6 +513,7 @@ class RunTopLevelCommand:
         _register_run_options(parser)
 
     def run(self, args, context) -> int | None:
+        from aworld_cli.commands.async_cmd import cli_async_mode
         from aworld_cli.main import (
             DirectRunLiveSummary,
             _direct_run_failure_outcome,
@@ -623,6 +627,7 @@ class RunTopLevelCommand:
                         judge_model_profile=judge_model_profile,
                     ),
                     live_summary=live_summary,
+                    cli_mode=cli_async_mode(args),
                 ),
                 deadline_summary=live_summary.snapshot,
                 one_shot=bool(args.non_interactive),

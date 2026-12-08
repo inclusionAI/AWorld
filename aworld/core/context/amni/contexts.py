@@ -8,14 +8,24 @@ from typing import Optional
 from pydantic import BaseModel, ConfigDict
 
 from aworld.checkpoint import (
+    BaseCheckpointRepository,
     create_checkpoint,
     CheckpointMetadata,
     Checkpoint,
     VersionUtils,
 )
-from aworld.checkpoint.inmemory import InMemoryCheckpointRepository
+from aworld.core.async_policy import get_effective_async_policy
+from aworld.core.context.session_resume import (
+    CheckpointScope,
+    CheckpointVersionConflictError,
+    ResumeManifest,
+    ResumeOutcome,
+    SessionResumeService,
+    encode_checkpoint_json,
+)
 from aworld.core.memory import AgentMemoryConfig
 from aworld.logs.util import logger
+from aworld.memory.main import MemoryFactory
 from aworld.memory.models import (
     UserProfile,
     MemoryMessage,
@@ -25,10 +35,12 @@ from aworld.memory.models import (
     ConversationSummary,
 )
 from aworld.models.llm import acall_llm_model
+from aworld.output import WorkSpace
 from .checkpoint.workspace import WorkspaceCheckpointRepository, CheckpointArtifact
+from .config import AmniConfigFactory, AmniContextConfig
 from .prompt.formatter.task_formatter import TaskFormatter
 from .prompt.prompts import AMNI_CONTEXT_PROMPT
-from .state import TaskInput, Summary
+from .state import TaskInput, TaskOutput, Summary
 from .utils import jsonplus
 from .worksapces import workspace_repo
 from ...task import TaskStatusValue
@@ -37,12 +49,10 @@ from ...task import TaskStatusValue
 class ContextManager(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
-    checkpoint_repo: InMemoryCheckpointRepository = None
+    checkpoint_repo: BaseCheckpointRepository | None = None
 
-    def __init__(self, checkpoint_repo: Optional[InMemoryCheckpointRepository] = None):
+    def __init__(self, checkpoint_repo: BaseCheckpointRepository | None = None):
         super().__init__()
-        from aworld.memory.main import MemoryFactory
-
         self._memory = MemoryFactory.instance()
         self.checkpoint_repo = checkpoint_repo or WorkspaceCheckpointRepository(
             workspaces=workspace_repo
@@ -129,29 +139,13 @@ class ContextManager(BaseModel):
     async def save_context(
         self, context: "ApplicationContext", **kwargs
     ) -> Optional[Checkpoint]:
-        """
-        Save context to memory and checkpoint concurrently.emo
+        """Commit conversation memory before measuring the checkpoint watermark."""
+        # Refresh can run independently, but the checkpoint must see committed memory.
+        async def save_checkpoint():
+            await self._save_conversations_to_memory(context, **kwargs)
+            return await self._save_context_checkpoint_async(context, **kwargs)
 
-        Args:
-            context: ApplicationContext
-            kwargs: additional keyword arguments
-
-        Returns:
-            None
-        """
-        # 1. Save conversations to memory
-        save_memory_task = self._save_conversations_to_memory(context, **kwargs)
-
-        # 2. Save checkpoint
-        save_checkpoint_task = self._save_context_checkpoint_async(context, **kwargs)
-
-        # 3. refresh workspace
-        refresh_workspace_working_dir = self._refresh_workspace(context)
-
-        # 3. Execute all three tasks concurrently
-        _, checkpoint, _ = await asyncio.gather(
-            save_memory_task, save_checkpoint_task, refresh_workspace_working_dir
-        )
+        checkpoint, _ = await asyncio.gather(save_checkpoint(), self._refresh_workspace(context))
 
         logger.info(
             f"[ContextManager] save context finished, session {context.session_id}, task {context.task_id}"
@@ -176,19 +170,33 @@ class ContextManager(BaseModel):
             return
 
         metadata = self._build_memory_message_metadata(task_input)
+        memory = self._memory
+        existing = []
+        root_agent_name = task_input.metadata.get("session_root_agent_name")
+        if root_agent_name:
+            memory = MemoryFactory.instance()
+            aliases = context.session_memory_agent_ids.get(root_agent_name, [agent_id])
+            try:
+                existing = [
+                    item for item in memory.get_all(filters={
+                        "user_id": task_input.user_id,
+                        "session_id": task_input.session_id,
+                        "task_id": task_input.task_id,
+                        "memory_type": ["init", "message"],
+                    })
+                    if item.agent_id in aliases
+                ]
+            except Exception as exc:
+                logger.warning(f"Could not read committed turn memory for {task_input.task_id}: {exc}")
+                return
 
-        await self._memory.add(
-            MemoryHumanMessage(
-                content=context.task_input_object.task_content, metadata=metadata
+        if not any(isinstance(item, MemoryHumanMessage) for item in existing):
+            await memory.add(
+                MemoryHumanMessage(content=task_input.task_content, metadata=metadata)
             )
-        )
-        # TODO: Optimize - only save core content
-        content = (
-            context.task_output
-            if context.task_output
-            else await TaskFormatter.format_task_history(context)
-        )
-        await self._memory.add(MemoryAIMessage(content=content, metadata=metadata))
+        if not any(isinstance(item, MemoryAIMessage) and not item.tool_calls for item in existing):
+            content = context.task_output or await TaskFormatter.format_task_history(context)
+            await memory.add(MemoryAIMessage(content=content, metadata=metadata))
         logger.info(
             f"[ContextManager] add task result to memory, session {context.session_id}, task {context.task_id}"
         )
@@ -350,7 +358,7 @@ class ContextManager(BaseModel):
             session_id=input.session_id,
             task_id=input.task_id,
             agent_id=input.agent_id,
-            agent_name=input.model,
+            agent_name=input.metadata.get("session_root_agent_name") or input.model,
             origin_user_input=input.origin_user_input,
         )
 
@@ -361,6 +369,8 @@ class ContextManager(BaseModel):
         context: "ApplicationContext",
         *,
         cache_boundary: bool = True,
+        expected_version: int | None = None,
+        resume_manifest: ResumeManifest | None = None,
         **kwargs,
     ) -> Checkpoint:
         start = time.time()
@@ -375,23 +385,44 @@ class ContextManager(BaseModel):
         if cache_boundary:
             context.advance_context_lifecycle(LifecycleAction.CHECKPOINT)
         # Use new Context functionality to create complete session state snapshot
-        values = context.to_dict()
+        values = context.to_dict(strict=True)
 
         # Add additional parameters
         values.update(kwargs)
 
-        metadata = CheckpointMetadata(session_id=session_id, task_id=task_id)
-        # Find last version checkpoint by session_id
-        last_checkpoint = await self.checkpoint_repo.aget_by_session(session_id)
-
-        checkpoint = create_checkpoint(
-            values=values,
-            metadata=metadata,
-            version=VersionUtils.get_next_version(last_checkpoint.version)
-            if last_checkpoint
-            else 1,
+        scope = context.task_input_object.checkpoint_scope
+        if resume_manifest is None and context.resume_manifest.agent_ids_by_name:
+            resume_manifest = SessionResumeService.checkpoint_manifest(context, MemoryFactory.instance())
+        metadata = CheckpointMetadata(
+            session_id=session_id, task_id=task_id, checkpoint_scope_id=scope.scope_id,
+            resume_manifest=resume_manifest.model_dump() if resume_manifest else None,
         )
-        await self.checkpoint_repo.aput(checkpoint)
+        if isinstance(self.checkpoint_repo, WorkspaceCheckpointRepository):
+            checkpoint = create_checkpoint(values=values, metadata=metadata)
+            policy = get_effective_async_policy(context)
+            await self.checkpoint_repo.aput(
+                checkpoint,
+                workspace=context.workspace,
+                scope=scope,
+                auto_version=True,
+                expected_version=expected_version,
+                retention=policy.checkpoint_retention if policy else 3,
+            )
+        else:
+            metadata.session_id = scope.scope_id
+            last_checkpoint = await self.checkpoint_repo.aget_by_session(scope.scope_id)
+            head_version = last_checkpoint.version if last_checkpoint else 0
+            if expected_version is not None and expected_version != head_version:
+                raise CheckpointVersionConflictError(
+                    f"Expected checkpoint head {expected_version}, found {head_version}"
+                )
+            checkpoint = create_checkpoint(
+                values=values,
+                metadata=metadata,
+                version=VersionUtils.get_next_version(head_version),
+            )
+            encode_checkpoint_json(checkpoint)
+            await self.checkpoint_repo.aput(checkpoint)
 
         logger.info(
             f"[ContextManager] Complete checkpoint saved for session {metadata.session_id}, task {metadata.task_id}, use {int(time.time() - start)}s"
@@ -399,40 +430,85 @@ class ContextManager(BaseModel):
 
         return checkpoint
 
-    async def build_context_from_checkpoint(
-        self, session_id: str
-    ) -> "ApplicationContext":
-        # Query checkpoint
-        checkpoint = await self.aget_checkpoint(session_id)
-        if not checkpoint:
-            logger.warning(
-                f"[ContextManager] No checkpoint found for session {session_id}"
-            )
-            return None
+    async def get_session_workspace(
+        self, scope_id: str, *, scope: CheckpointScope | None = None
+    ) -> WorkSpace:
+        if isinstance(self.checkpoint_repo, WorkspaceCheckpointRepository):
+            return await self.checkpoint_repo.get_session_workspace(scope_id, scope=scope)
+        return await workspace_repo.get_session_workspace(scope_id, scope=scope)
 
-        logger.info(
-            f"[ContextManager] Found checkpoint for session {session_id}, task {checkpoint.metadata.task_id}"
-        )
-
-        # Restore Context from checkpoint
+    async def restore_context_checkpoint(
+        self, scope_id: str, *, context_config: AmniContextConfig | None = None,
+        workspace: WorkSpace | None = None, task_input: TaskInput | None = None,
+        scope: CheckpointScope | None = None,
+    ) -> tuple[Optional["ApplicationContext"], ResumeOutcome]:
         from . import ApplicationContext
-
-        context = ApplicationContext.from_dict(checkpoint.values)
         from aworld.core.context.compiler import LifecycleAction
 
-        context.advance_context_lifecycle(LifecycleAction.RESUME)
+        checkpoint = None
+        try:
+            checkpoint = await self.aget_checkpoint(scope_id, workspace=workspace, scope=scope)
+            if checkpoint is None:
+                return None, ResumeOutcome("missing", scope_id)
+            if workspace is None:
+                workspace = await self.get_session_workspace(scope_id, scope=scope)
+            context = ApplicationContext.from_dict(
+                checkpoint.values, context_config=context_config or AmniConfigFactory.create(),
+                workspace=workspace, strict=True,
+            )
+            if context.task_input_object.checkpoint_scope.scope_id != scope_id:
+                raise ValueError("Checkpoint task input belongs to a different scope")
+            manifest = ResumeManifest.model_validate(
+                getattr(checkpoint.metadata, "resume_manifest", None) or {}
+            )
+        except (OSError, TypeError, ValueError, KeyError) as exc:
+            warning = f"Invalid checkpoint for {scope_id}: {exc}"
+            logger.warning(warning)
+            return None, ResumeOutcome(
+                "invalid", scope_id, checkpoint_version=checkpoint.version if checkpoint else None,
+                warning=warning,
+            )
 
-        workspace = await workspace_repo.get_session_workspace(
-            session_id=context.session_id
+        outcome = ResumeOutcome(
+            "restored", scope_id, checkpoint_version=checkpoint.version,
+            source_task_id=manifest.last_task_id or checkpoint.metadata.task_id or context.task_id,
+            source_task_epoch=(
+                manifest.last_task_epoch if manifest.last_task_epoch is not None else context.task_epoch
+            ),
+            agent_ids_by_name=manifest.agent_ids_by_name,
+            memory_watermark=manifest.memory_watermark,
         )
-        context.workspace = workspace
+        context.resume_outcome = outcome
+        context.resume_manifest = manifest
+        if task_input is not None:
+            context.put("origin_task_input", context.task_input)
+            context.put("origin_task_output", context.task_output)
+            if task_input.task_id != context.task_id:
+                context.advance_context_lifecycle(LifecycleAction.NEW_TASK)
+            context.task_id = task_input.task_id
+            context.task_state.set_task_input(task_input)
+            context.task_state.set_task_output(TaskOutput())
+        context.advance_context_lifecycle(LifecycleAction.RESUME)
+        await context.init_working_dir()
+        return context, outcome
 
-        logger.info(
-            f"[ContextManager] Successfully reloaded context for session {session_id} {context}"
+    async def build_context_from_checkpoint(
+        self, scope_id: str, *, context_config: AmniContextConfig | None = None,
+        workspace: WorkSpace | None = None,
+    ) -> Optional["ApplicationContext"]:
+        context, _ = await self.restore_context_checkpoint(
+            scope_id, context_config=context_config, workspace=workspace,
         )
         return context
 
-    async def aget_checkpoint(self, session_id: str) -> Optional[Checkpoint]:
+    async def aget_checkpoint(
+        self, session_id: str, *, workspace: WorkSpace | None = None,
+        scope: CheckpointScope | None = None,
+    ) -> Optional[Checkpoint]:
+        if isinstance(self.checkpoint_repo, WorkspaceCheckpointRepository):
+            return await self.checkpoint_repo.aget_by_session(
+                session_id, workspace=workspace, scope=scope
+            )
         return await self.checkpoint_repo.aget_by_session(session_id)
 
     def delete_checkpoint(self, session_id: str) -> None:
@@ -445,8 +521,10 @@ class ContextManager(BaseModel):
     async def aget_checkpoint_artifact(
         self, context: "ApplicationContext", session_id: str
     ) -> Optional[CheckpointArtifact]:
-        checkpoint = await self.aget_checkpoint(session_id)
+        scope = context.task_input_object.checkpoint_scope
+        checkpoint = await self.aget_checkpoint(session_id, workspace=context.workspace, scope=scope)
         if checkpoint and checkpoint.metadata and checkpoint.metadata.artifact_id:
-            workspace = await workspace_repo.get_session_workspace(session_id)
-            return workspace.get_artifact(checkpoint.metadata.artifact_id)
+            return CheckpointArtifact(
+                content=checkpoint.model_dump(), artifact_id=checkpoint.metadata.artifact_id
+            )
         return None

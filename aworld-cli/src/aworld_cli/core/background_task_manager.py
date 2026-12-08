@@ -14,7 +14,9 @@ from pathlib import Path
 from typing import Dict, List, Optional
 from rich.console import Console
 
+from aworld.core.async_subtask import SubTaskRecord, SubTaskRegistry
 from aworld.core.common import TaskStatusValue
+from aworld.core.context.session_resume import resolve_checkpoint_scope
 from aworld.core.task import Task, TaskResponse
 from aworld.runner import Runners
 from aworld.logs.util import logger
@@ -37,7 +39,10 @@ class BackgroundTaskManager:
         output_dir: Directory for task output log files (default: .aworld/tasks)
     """
 
-    def __init__(self, session_id: str, console: Optional[Console] = None, output_dir: Optional[str] = None):
+    def __init__(
+        self, session_id: str, console: Optional[Console] = None, output_dir: Optional[str] = None,
+        *, workspace_path: str | Path | None = None, executor=None,
+    ):
         """
         Initialize background task manager.
 
@@ -46,18 +51,33 @@ class BackgroundTaskManager:
             console: Optional Rich console for logging
             output_dir: Optional output directory path (default: .aworld/tasks)
         """
-        self.session_id = session_id
+        self._session_id = session_id
         self.console = console
         self.tasks: Dict[str, TaskMetadata] = {}
         self._task_counter = 0
         self._lock = asyncio.Lock()
+        self._executor = executor
 
         # Setup output directory for task logs
-        self.output_dir = Path(output_dir or ".aworld/tasks")
+        self.output_dir = Path(output_dir or (Path(workspace_path or ".") / ".aworld" / "tasks"))
+        if workspace_path is None:
+            workspace_path = (
+                self.output_dir.parent.parent if self.output_dir.parts[-2:] == (".aworld", "tasks")
+                else self.output_dir
+            )
+        self._registry = SubTaskRegistry.for_workspace(workspace_path)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.metadata_file = self.output_dir / "tasks.json"
         logger.info(f"[BackgroundTaskManager] Output directory: {self.output_dir}")
         self._load_persisted_tasks()
+
+    @property
+    def session_id(self) -> str:
+        return getattr(self._executor, "session_id", None) or self._session_id
+
+    @session_id.setter
+    def session_id(self, session_id: str) -> None:
+        self._session_id = session_id
 
     def _get_task_output_path(self, task_id: str) -> Path:
         """
@@ -77,7 +97,11 @@ class BackgroundTaskManager:
             "session_id": self.session_id,
             "task_counter": self._task_counter,
             "updated_at": datetime.now().isoformat(),
-            "tasks": [task.to_dict() for task in self.list_tasks()],
+            "tasks": [
+                task.to_dict() for task in sorted(
+                    self.tasks.values(), key=lambda task: task.submitted_at, reverse=True,
+                )
+            ],
         }
 
     def _write_persisted_tasks(self, payload: dict) -> None:
@@ -295,8 +319,11 @@ class BackgroundTaskManager:
         """
         async with self._lock:
             # Generate task ID
-            task_id = f"task-{self._task_counter:03d}"
-            self._task_counter += 1
+            while True:
+                task_id = f"task-{self._task_counter:03d}"
+                self._task_counter += 1
+                if task_id not in self.tasks and self._registry.get_record(self.session_id, task_id) is None:
+                    break
 
             # Create metadata
             metadata = TaskMetadata(
@@ -304,9 +331,12 @@ class BackgroundTaskManager:
                 status="pending",
                 agent_name=agent_name,
                 task_content=task_content,
-                submitted_at=datetime.now()
+                submitted_at=datetime.now(),
+                output_file=str(self._get_task_output_path(task_id)),
+                root_session_id=self.session_id,
             )
             self.tasks[task_id] = metadata
+            self._mirror_dispatch(metadata)
             await self._persist_tasks()
 
             # Submit to background
@@ -353,6 +383,7 @@ class BackgroundTaskManager:
         metadata = self.tasks[task_id]
         metadata.status = "running"
         metadata.started_at = datetime.now()
+        self._mirror_dispatch(metadata)
         await self._persist_tasks()
 
         # Setup output file
@@ -373,8 +404,9 @@ class BackgroundTaskManager:
                 task = Task(
                     input=task_content,
                     swarm=swarm,
-                    session_id=self.session_id,
-                    context_config=context_config
+                    session_id=resolve_checkpoint_scope(metadata.root_session_id, task_id).scope_id,
+                    context_config=context_config,
+                    detached_lifetime=True,
                 )
 
                 # Run with streaming (existing infrastructure)
@@ -493,9 +525,44 @@ class BackgroundTaskManager:
         finally:
             metadata.completed_at = datetime.now()
             try:
+                self._mirror_dispatch(metadata)
                 await self._persist_tasks()
             except Exception as e:
                 logger.warning(f"[BackgroundTaskManager] Failed to persist tasks in finally: {e}")
+
+    def _mirror_dispatch(self, task: TaskMetadata) -> None:
+        root_id = task.root_session_id or self.session_id
+        scope = resolve_checkpoint_scope(root_id, task.task_id)
+        self._registry.put(SubTaskRecord(
+            sub_task_id=task.task_id, root_session_id=root_id, sub_session_id=scope.scope_id,
+            subagent_name=task.agent_name, directive=task.task_content, status=task.status,
+            origin_source="cli_dispatch", checkpoint_scope_id=scope.scope_id,
+            output_log_path=task.output_file, current_step=task.current_step,
+            progress_percentage=task.progress_percentage,
+            result_summary=str(task.result) if task.result is not None else None,
+            error=str(task.error) if task.error is not None else None,
+            created_at=task.submitted_at.isoformat(),
+            started_at=task.started_at.isoformat() if task.started_at else None,
+            completed_at=task.completed_at.isoformat() if task.completed_at else None,
+        ))
+
+    def _subtask_metadata(self, record: SubTaskRecord, *, load_output: bool = False) -> TaskMetadata:
+        handle = self._registry.get_handle(record.root_session_id, record.sub_task_id)
+        task = TaskMetadata(
+            task_id=record.sub_task_id, agent_name=record.subagent_name,
+            task_content=record.directive, status=record.status,
+            submitted_at=datetime.fromisoformat(record.created_at),
+            started_at=TaskMetadata._parse_datetime(record.started_at),
+            completed_at=TaskMetadata._parse_datetime(record.completed_at),
+            asyncio_task=handle.asyncio_task if handle else None,
+            current_step=record.current_step, progress_percentage=record.progress_percentage,
+            result=record.result_summary, error=record.error, output_file=record.output_log_path,
+            origin_source=record.origin_source, checkpoint_version=record.checkpoint_version,
+            root_session_id=record.root_session_id,
+        )
+        if load_output:
+            self._load_output_buffer_from_log(task)
+        return task
 
     def list_tasks(self) -> List[TaskMetadata]:
         """
@@ -509,8 +576,12 @@ class BackgroundTaskManager:
             >>> for task in tasks:
             ...     print(f"{task.task_id}: {task.status}")
         """
+        spawned = [
+            self._subtask_metadata(record) for record in self._registry.list_records(self.session_id)
+            if record.origin_source == "agent_spawn" and record.sub_task_id not in self.tasks
+        ]
         return sorted(
-            self.tasks.values(),
+            [*self.tasks.values(), *spawned],
             key=lambda t: t.submitted_at,
             reverse=True
         )
@@ -530,7 +601,12 @@ class BackgroundTaskManager:
             >>> if task:
             ...     print(task.status)
         """
-        return self.tasks.get(task_id)
+        if task_id in self.tasks:
+            return self.tasks[task_id]
+        record = self._registry.get_record(self.session_id, task_id)
+        if record is not None and record.origin_source == "agent_spawn":
+            return self._subtask_metadata(record, load_output=True)
+        return None
 
     async def cancel_task(self, task_id: str) -> bool:
         """
@@ -550,7 +626,7 @@ class BackgroundTaskManager:
         async with self._lock:
             metadata = self.tasks.get(task_id)
             if not metadata:
-                return False
+                return bool(await self._registry.cancel(self.session_id, task_id))
 
             if metadata.status != "running":
                 return False
@@ -564,6 +640,50 @@ class BackgroundTaskManager:
 
             return False
 
+    def _get_spawned_record(self, task_id: str) -> SubTaskRecord:
+        record = self._registry.get_record(self.session_id, task_id)
+        if record is None or record.origin_source != "agent_spawn":
+            raise ValueError(f"Background subagent task '{task_id}' not found")
+        return record
+
+    async def steer_task(self, task_id: str, directive: str, *, strategy="enqueue") -> None:
+        from aworld.core.tool.builtin.spawn_subagent_tool import steer_registered_subtask
+
+        record = self._get_spawned_record(task_id)
+        if self._executor is not None:
+            policy = await self._executor.resolve_session_async_policy(self.session_id)
+            if not policy.enabled or not policy.enable_live_steering:
+                raise ValueError("Live steering is disabled for this session")
+        if record.status in {"paused", "interrupted"}:
+            await self.resume_task(task_id, directive)
+        else:
+            await steer_registered_subtask(self._registry, record, directive, strategy=strategy)
+
+    async def resume_task(self, task_id: str, directive: str | None = None) -> None:
+        from aworld.core.common import ActionModel
+        from aworld.core.tool.builtin.spawn_subagent_tool import (
+            SpawnSubagentTool, resume_registered_subtask,
+        )
+
+        record = self._get_spawned_record(task_id)
+        if self._executor is not None:
+            policy = await self._executor.resolve_session_async_policy(self.session_id)
+            if not policy.enabled:
+                raise ValueError("Async mode is disabled for this session")
+        if self._registry.get_handle(self.session_id, task_id) is not None or self._executor is None:
+            resume_registered_subtask(self._registry, record, directive)
+            return
+
+        task = await self._executor._build_task(directive or record.directive, session_id=self.session_id)
+        task.context.set_task(task)
+        action = ActionModel(
+            tool_name="spawn_subagent", action_name="resume_task",
+            params={"task_id": task_id, "directive": directive},
+        )
+        observation, reward, *_ = await SpawnSubagentTool().do_step([action], context=task.context)
+        if not reward:
+            raise ValueError(observation.content)
+
     def get_stats(self) -> Dict[str, int]:
         """
         Get task statistics.
@@ -575,18 +695,20 @@ class BackgroundTaskManager:
             >>> stats = manager.get_stats()
             >>> print(f"Total: {stats['total']}, Running: {stats['running']}")
         """
+        tasks = self.list_tasks()
         stats = {
-            "total": len(self.tasks),
+            "total": len(tasks),
             "running": 0,
             "completed": 0,
             "failed": 0,
             "cancelled": 0,
             "interrupted": 0,
             "timeout": 0,
-            "pending": 0
+            "pending": 0,
+            "paused": 0,
         }
 
-        for task in self.tasks.values():
+        for task in tasks:
             if task.status in stats:
                 stats[task.status] += 1
 

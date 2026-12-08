@@ -71,6 +71,8 @@ def _append_steering_event(
 
 def _serialize_steering_item(item: Any) -> dict[str, Any]:
     return {
+        "steer_id": getattr(item, "steer_id", None),
+        "strategy": getattr(item, "strategy", None),
         "sequence": getattr(item, "sequence", None),
         "text": getattr(item, "text", None),
         "created_at": getattr(item, "created_at", None),

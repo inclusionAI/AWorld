@@ -20,6 +20,8 @@ from typing import Callable, Optional
 os.environ.setdefault("AWORLD_DISABLE_CONSOLE_LOG", "true")
 
 from aworld.plugins.discovery import discover_plugins
+from aworld.core.async_policy import ASYNC_MODES
+from .commands.async_cmd import cli_async_mode, register_async_options
 
 from .async_runtime import (
     DirectRunDeadlineExceeded,
@@ -1037,6 +1039,7 @@ def build_parser(zh: bool = False) -> argparse.ArgumentParser:
             '"batch-job" to run batch jobs, "plugins" to manage plugins, "skill" to manage installed skills, and "gateway" to manage the gateway.'
         ),
     )
+    register_async_options(parser)
     parser.add_argument("--task", type=str, help="发送给 agent 的任务（非交互模式）" if zh else "Task to send to agent (non-interactive mode)")
     parser.add_argument("--agent", type=str, help="要使用的 agent 名称（直接运行模式必需）" if zh else "Agent name (default: Aworld in interactive mode; required for direct run mode)")
     parser.add_argument("--skill", dest="skill", action="append", help="显式请求一个已安装的 skill 名称。可重复传入。" if zh else "Explicitly request an installed skill by name. Can be passed multiple times.")
@@ -1162,6 +1165,7 @@ _GLOBAL_OPTIONS_WITH_VALUES = {
     "--mcp-host",
     "--mcp-port",
 }
+_ASYNC_STARTUP_COMMANDS = {"interactive", "run", "resume", "serve", "acp", "gateway"}
 
 
 def _find_top_level_command_index(argv: list[str], registry: TopLevelCommandRegistry) -> int | None:
@@ -1172,6 +1176,9 @@ def _find_top_level_command_index(argv: list[str], registry: TopLevelCommandRegi
         if token in _GLOBAL_OPTIONS_WITH_VALUES:
             index += 2
             continue
+        if token == "--async" and index + 1 < len(argv) and argv[index + 1] in ASYNC_MODES:
+            index += 2
+            continue
         if token.startswith("-"):
             index += 1
             continue
@@ -1180,6 +1187,38 @@ def _find_top_level_command_index(argv: list[str], registry: TopLevelCommandRegi
         return None
 
     return None
+
+
+def _move_async_options_after_command(argv: list[str], command_index: int) -> tuple[list[str], int]:
+    """Let each host parser see its async options on either side of the command."""
+    prefix = []
+    suffix = []
+    async_options = []
+    index = 1
+    while index < len(argv):
+        if index == command_index:
+            index += 1
+            continue
+        part = prefix if index < command_index else suffix
+        token = argv[index]
+        if token == "--":
+            part.extend(argv[index:])
+            break
+        if token == "--async":
+            mode = "on"
+            if index + 1 < len(argv) and argv[index + 1] in ASYNC_MODES:
+                index += 1
+                mode = argv[index]
+            async_options.append(f"--async={mode}")
+        elif token == "--no-async" or token.startswith("--async="):
+            async_options.append(token)
+        else:
+            part.append(token)
+            if token in _GLOBAL_OPTIONS_WITH_VALUES and index + 1 < len(argv):
+                index += 1
+                part.append(argv[index])
+        index += 1
+    return [argv[0], *prefix, argv[command_index], *async_options, *suffix], len(prefix) + 1
 
 
 def _maybe_dispatch_top_level_command(argv: list[str]) -> bool:
@@ -1195,6 +1234,8 @@ def _maybe_dispatch_top_level_command(argv: list[str]) -> bool:
     command = registry.get(argv[command_index])
     if command is None:
         return False
+    if canonical_name in _ASYNC_STARTUP_COMMANDS:
+        argv, command_index = _move_async_options_after_command(argv, command_index)
 
     parser = argparse.ArgumentParser(prog="aworld-cli")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -1207,7 +1248,9 @@ def _maybe_dispatch_top_level_command(argv: list[str]) -> bool:
 
     try:
         args = parser.parse_args(parse_argv)
-    except SystemExit:
+    except SystemExit as exc:
+        if exc.code:
+            raise
         return True
 
     selected_command = registry.get(canonical_name or getattr(args, "command", ""))
@@ -1307,6 +1350,7 @@ def main():
         remote_backends=args.remote_backend,
         local_dirs=args.agent_dir,
         agent_files=args.agent_file,
+        cli_mode=cli_async_mode(args),
         self_evolve_config=_self_evolve_config_from_cli_mode(
             args.evolve,
             judge_agent=args.judge_agent,
@@ -1330,6 +1374,7 @@ async def _run_interactive_mode(
     resume_cwd: str | None = None,
     fail_on_missing_agent: bool = False,
     self_evolve_config=None,
+    cli_mode: str | None = None,
 ):
     """
     Run interactive mode using CliRuntime directly.
@@ -1363,6 +1408,7 @@ async def _run_interactive_mode(
         resume_cwd=resume_cwd,
         fail_on_missing_agent=fail_on_missing_agent,
         self_evolve_config=self_evolve_config,
+        cli_async_mode=cli_mode,
     )
     runtime.cli._pending_skill_overrides = list(requested_skill_names or [])
     try:
@@ -1384,7 +1430,8 @@ async def _run_serve_mode(
     mcp_port: int = 8001,
     remote_backends: Optional[list[str]] = None,
     local_dirs: Optional[list[str]] = None,
-    agent_files: Optional[list[str]] = None
+    agent_files: Optional[list[str]] = None,
+    cli_mode: str | None = None,
 ) -> None:
     """
     Run server mode: start HTTP and/or MCP servers.
@@ -1439,7 +1486,8 @@ async def _run_serve_mode(
             host=http_host,
             port=http_port,
             title="AWorld Agent Server",
-            version="1.0.0"
+            version="1.0.0",
+            cli_async_mode=cli_mode,
         )
         protocols.append(http_protocol)
         print(f"🌐 HTTP server will start on http://{http_host}:{http_port}")
@@ -1448,7 +1496,8 @@ async def _run_serve_mode(
     if mcp:
         mcp_kwargs = {
             "name": mcp_name,
-            "transport": mcp_transport
+            "transport": mcp_transport,
+            "cli_async_mode": cli_mode,
         }
         if mcp_transport in ["sse", "streamable-http"]:
             mcp_kwargs["host"] = mcp_host
@@ -2453,6 +2502,7 @@ async def _run_direct_mode(
     echo_prompt_as_turn: bool = False,
     self_evolve_config=None,
     live_summary: DirectRunLiveSummary | None = None,
+    cli_mode: str | None = None,
 ) -> object:
     """
     Run agent in direct mode (non-interactive).
@@ -2499,6 +2549,8 @@ async def _run_direct_mode(
             fail_on_missing_agent=fail_on_missing_agent,
             self_evolve_config=self_evolve_config,
             skill_paths=skill_paths,
+            cli_async_mode=cli_mode,
+            one_shot_host=session_mode != "interactive",
         )
     except Exception as exc:
         return _direct_run_failure_outcome(

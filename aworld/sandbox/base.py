@@ -7,7 +7,7 @@ import os
 import threading
 import uuid
 from datetime import datetime
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, TYPE_CHECKING
 
 from aworld.logs.util import logger
 from aworld.sandbox.api.setup import SandboxSetup
@@ -29,6 +29,9 @@ from aworld.sandbox.declared_write import (
     ControllerWriteBarrierTimeout,
     controller_public_write_barrier,
 )
+
+if TYPE_CHECKING:
+    from aworld.sandbox.lease import SandboxLease, SandboxLeaseManager
 
 
 class BaseSandbox(SandboxSetup):
@@ -86,6 +89,12 @@ class BaseSandbox(SandboxSetup):
         self._timeout = timeout or self.default_sandbox_timeout
         self._metadata = metadata or {}
         self._env_type = env_type or SandboxEnvType.LOCAL
+        self._task_ref_lock = threading.RLock()
+        self._active_task_refs: set[str] = set()
+        self._detach_on_cleanup = False
+        self._locally_detached = False
+        self._active_lease: Optional["SandboxLease"] = None
+        self._lease_manager: Optional["SandboxLeaseManager"] = None
         # Tool execution state belongs to the Sandbox control plane, not to an
         # individual terminal/filesystem provider or transport implementation.
         self._tool_observation_runtime = SandboxToolObservationRuntime()
@@ -111,10 +120,84 @@ class BaseSandbox(SandboxSetup):
         """Get the skill configurations."""
         pass
 
-    @abc.abstractmethod
-    async def cleanup(self) -> bool:
-        """Clean up the sandbox resources."""
-        pass
+    def acquire_task_ref(self, task_id: str) -> None:
+        with self._task_ref_lock:
+            self._active_task_refs.add(task_id)
+            task_list = self._metadata.get("task_list")
+            if task_list is None:
+                task_list = self._metadata["task_list"] = []
+            if task_id not in task_list:
+                task_list.append(task_id)
+
+    def release_task_ref(self, task_id: str) -> int:
+        with self._task_ref_lock:
+            self._active_task_refs.discard(task_id)
+            task_list = self._metadata.get("task_list") or []
+            if task_id in task_list:
+                task_list.remove(task_id)
+            return max(len(self._active_task_refs), len(task_list))
+
+    def has_active_task_refs(self) -> bool:
+        with self._task_ref_lock:
+            return bool(self._active_task_refs or self._metadata.get("task_list"))
+
+    def bind_lease(
+        self, lease: "SandboxLease", *, lease_manager: Optional["SandboxLeaseManager"] = None,
+        detach_on_cleanup: bool = True,
+    ) -> None:
+        if lease.sandbox_id != self.sandbox_id:
+            raise ValueError(f"Lease for {lease.sandbox_id} cannot bind to sandbox {self.sandbox_id}")
+        self._active_lease = lease
+        self._lease_manager = lease_manager
+        self._detach_on_cleanup = detach_on_cleanup
+
+    def supports_remote_attach(self) -> bool:
+        return False
+
+    def get_attach_descriptor(self) -> dict[str, Any]:
+        raise NotImplementedError(f"{type(self).__name__} does not provide an attach descriptor")
+
+    async def detach(self) -> bool:
+        """Close this sandbox's local MCP bridge and registration."""
+        if self._locally_detached:
+            return True
+        manager = SandboxManager.get_instance()
+        try:
+            mcpservers = getattr(self, "_mcpservers", None)
+            if mcpservers:
+                await mcpservers.cleanup()
+        except Exception as exc:
+            logger.warning(f"Failed to cleanup MCP servers for sandbox {self.sandbox_id}: {exc}")
+            return False
+        finally:
+            if any(sandbox is self for sandbox in manager.get_sandbox_instances()):
+                manager.unregister_sandbox(self.sandbox_id)
+        self._locally_detached = True
+        return True
+
+    async def destroy(self) -> bool:
+        """Detach the local bridge and remove provider-owned resources."""
+        detached = await self.detach()
+        try:
+            removed = await self.remove()
+        except Exception as exc:
+            logger.warning(f"Failed to remove sandbox {self.sandbox_id}: {exc}")
+            return False
+        return detached and removed is not False
+
+    async def cleanup(self) -> None:
+        """Clean up the resources owned by this sandbox instance."""
+        if not getattr(self, "_detach_on_cleanup", False):
+            await self.destroy()
+            return
+        lease = self._active_lease
+        manager = self._lease_manager
+        if await self.detach() and lease is not None and manager is not None:
+            await manager.release(
+                lease.sandbox_id, owner_id=lease.owner_id, fencing_token=lease.fencing_token,
+            )
+            if self._active_lease is lease:
+                self._active_lease = None
 
     async def __aenter__(self):
         """Async context manager entry. Returns self for use in `async with sandbox:`."""
@@ -484,6 +567,8 @@ class BaseSandbox(SandboxSetup):
 
     def __del__(self):
         """Ensure resources are cleaned up when the object is garbage collected."""
+        if getattr(self, "_locally_detached", False):
+            return
         try:
             try:
                 asyncio.get_running_loop()

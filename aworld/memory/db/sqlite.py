@@ -170,6 +170,7 @@ class SQLiteMemoryStore(MemoryStore):
             return MemoryHumanMessage(
                 metadata=MessageMetadata(**memory_meta),
                 content=self._deserialize_content(content),
+                memory_type=memory_type or "init",
                 **base_data
             )
         elif memory_type == 'summary':

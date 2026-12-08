@@ -4,6 +4,7 @@ from typing import Dict, Any, Optional, List, Union
 from pydantic import BaseModel, Field
 
 from aworld.config import ConfigDict
+from aworld.core.context.session_resume import CheckpointScope, resolve_checkpoint_scope
 from aworld.memory.models import Fact, MemoryMessage, MemorySummary, UserProfile
 from aworld.output import Artifact
 
@@ -67,6 +68,7 @@ class TaskInput(OpenAIChatCompletionForm):
     user_id: str = "user"
     session_id: str
     task_id: str
+    checkpoint_scope_id: Optional[str] = None
 
     # Task input content
     task_content: Union[Optional[str], list[dict]] = ""
@@ -92,6 +94,14 @@ class TaskInput(OpenAIChatCompletionForm):
         """
         return self.model
 
+    @property
+    def checkpoint_scope(self) -> CheckpointScope:
+        if self.checkpoint_scope_id:
+            child_scope = resolve_checkpoint_scope(self.session_id, self.task_id)
+            if self.checkpoint_scope_id == child_scope.scope_id:
+                return child_scope
+        return resolve_checkpoint_scope(self.checkpoint_scope_id or self.session_id)
+
     def new_subtask(self, sub_task_content: str, sub_task_id: str = None) -> "TaskInput":
         """
         Create new subtask input
@@ -112,6 +122,7 @@ class TaskInput(OpenAIChatCompletionForm):
             user_id=self.user_id,
             session_id=self.session_id,
             task_id=sub_task_id,
+            checkpoint_scope_id=resolve_checkpoint_scope(self.session_id, sub_task_id).scope_id,
             task_content=sub_task_content,
             origin_user_input=sub_task_content,
         )

@@ -36,6 +36,7 @@ class McpProtocol(AppProtocol):
         transport: str = "stdio",
         host: Optional[str] = None,
         port: Optional[int] = None,
+        cli_async_mode: str | None = None,
     ):
         """
         Initialize MCP Protocol.
@@ -55,6 +56,7 @@ class McpProtocol(AppProtocol):
         self.transport = transport
         self.host = host
         self.port = port
+        self.cli_async_mode = cli_async_mode
         self.server = FastMCP(name)
         self._running = False
         self._register_tools()
@@ -242,7 +244,9 @@ class McpProtocol(AppProtocol):
                     swarm=swarm,
                     context_config=context_config,
                     console=None,  # No console output for MCP
-                    session_id=session_id
+                    session_id=session_id,
+                    cli_async_mode=self.cli_async_mode,
+                    agent_enable_async=getattr(agent, "enable_async", None),
                 )
                 
                 # Execute chat (LocalAgentExecutor uses chat method)

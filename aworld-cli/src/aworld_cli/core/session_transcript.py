@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 import os
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from aworld.utils.runtime_state import get_runtime_state_root, runtime_state_path
+from .session_store import _locked_index_file
 
 
 TRANSCRIPT_RELATIVE_DIR = Path(".aworld") / "sessions" / "transcripts"
@@ -37,11 +39,13 @@ class CliSessionTranscript:
         self,
         root: str | os.PathLike[str] | None = None,
         history_path: str | os.PathLike[str] | None = None,
+        *,
+        use_runtime_state: bool = False,
     ) -> None:
         self.root = Path(root).expanduser().resolve() if root is not None else Path.cwd().resolve()
         self._transcript_dir = (
             self.root / TRANSCRIPT_RELATIVE_DIR
-            if root is not None or get_runtime_state_root() is None
+            if (root is not None and not use_runtime_state) or get_runtime_state_root() is None
             else runtime_state_path(
                 "sessions",
                 "transcripts",
@@ -92,10 +96,18 @@ class CliSessionTranscript:
             },
         ]
         path = self.path_for(session_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("ab") as handle:
-            for event in events:
-                handle.write(json.dumps(event, ensure_ascii=False).encode("utf-8") + b"\n")
+        with _locked_index_file(path):
+            previous = self._read_transcript_events(session_id)
+            seq = max(
+                (event["seq"] for event in previous if type(event.get("seq")) is int),
+                default=0,
+            )
+            payload = "".join(
+                json.dumps({**event, "seq": seq + index}, ensure_ascii=False) + "\n"
+                for index, event in enumerate(events, start=1)
+            )
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(payload)
 
     def build_replay(self, session_id: str) -> TranscriptReplay | None:
         rendered = self.render_for_terminal(session_id)
@@ -144,13 +156,12 @@ class CliSessionTranscript:
     @staticmethod
     def _dedupe_events(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         deduped: list[dict[str, Any]] = []
-        seen: set[tuple[str, str, str, str]] = set()
-        rich_content_keys = {
+        rich_content_counts = Counter(
             (str(event.get("event") or ""), str(event.get("content") or "").strip())
             for event in events
             if str(event.get("content") or "").strip()
-            and (str(event.get("task_id") or "") or str(event.get("recorded_at") or ""))
-        }
+            and (event.get("task_id") or event.get("recorded_at") or event.get("seq"))
+        )
         dangling_task_ids = {
             str(event.get("task_id") or "")
             for event in events
@@ -158,30 +169,19 @@ class CliSessionTranscript:
             and not str(event.get("content") or "").strip()
             and str(event.get("task_id") or "")
         }
-        for event in events:
+        for event in reversed(events):
             kind = str(event.get("event") or "")
             content = str(event.get("content") or "").strip()
             if not content:
                 continue
             if kind == "user" and str(event.get("task_id") or "") in dangling_task_ids:
                 continue
-            if (
-                not str(event.get("task_id") or "")
-                and not str(event.get("recorded_at") or "")
-                and (kind, content) in rich_content_keys
-            ):
+            legacy = not (event.get("task_id") or event.get("recorded_at") or event.get("seq"))
+            if legacy and rich_content_counts[kind, content] > 0:
+                rich_content_counts[kind, content] -= 1
                 continue
-            key = (
-                kind,
-                content,
-                str(event.get("task_id") or ""),
-                str(event.get("recorded_at") or ""),
-            )
-            if key in seen:
-                continue
-            seen.add(key)
             deduped.append(event)
-        return deduped
+        return list(reversed(deduped))
 
     def _read_transcript_events(self, session_id: str) -> list[dict[str, Any]]:
         path = self.path_for(session_id)
@@ -194,7 +194,7 @@ class CliSessionTranscript:
                     event = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                if event.get("session_id") == session_id:
+                if isinstance(event, dict) and event.get("session_id") == session_id:
                     events.append(event)
         except OSError:
             return []

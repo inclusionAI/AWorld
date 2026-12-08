@@ -284,7 +284,7 @@ async def test_connector_process_message_reset_command_rotates_session_and_sends
         ("user-1", "echo:hello again", {}),
     ]
     assert first_session_binding != second_session_binding
-    assert connector._token_store.get("wx-account", "user-1") is None
+    assert connector._token_store.get("wx-account", "user-1") == "ctx-newer"
     assert len(router.calls) == 1
     assert inbound.text == "hello again"
     assert inbound.metadata["session_binding_conversation_id"] == second_session_binding
@@ -411,7 +411,7 @@ async def test_connector_keeps_group_messages_serialized_when_auto_steer_enabled
     from aworld_gateway.channels.wechat.connector import WechatConnector
 
     router = _BlockingWechatRouter()
-    cfg = WechatChannelConfig(default_agent_id="aworld", auto_steer_while_running=True)
+    cfg = WechatChannelConfig(default_agent_id="aworld", auto_steer_while_running=True, group_policy="open")
     monkeypatch.setenv("AWORLD_WECHAT_ACCOUNT_ID", "wx-account")
     monkeypatch.setenv("AWORLD_WECHAT_TOKEN", "wx-token")
     monkeypatch.setenv("AWORLD_WECHAT_BASE_URL", "https://ilink.example.test")
@@ -454,8 +454,8 @@ async def test_connector_keeps_group_messages_serialized_when_auto_steer_enabled
     await connector.stop()
 
     assert sent == [
-        ("user-1", "echo:first", {}),
-        ("user-1", "echo:second", {}),
+        ("group-1", "echo:first", {}),
+        ("group-1", "echo:second", {}),
     ]
 
 

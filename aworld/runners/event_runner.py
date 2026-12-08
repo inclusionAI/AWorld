@@ -628,45 +628,38 @@ class TaskEventRunner(TaskRunner):
                     except BaseException as outputs_exc:
                         cleanup_error = cleanup_error or outputs_exc
                         logger.warning("Output completion failed during terminal cleanup: {}", outputs_exc)
-                    # Snapshot to avoid iteration issues if AgentFactory registry changes during awaits.
-                    agents_snapshot = list(AgentFactory._agent_instance.values())
+                    # Snapshot the swarm, since sandbox cleanup can await transport shutdown.
+                    agents = getattr(self.swarm, "agents", None)
+                    agents_snapshot = list(
+                        (agents if agents is not None else AgentFactory._agent_instance).values()
+                    )
+                    seen_sandboxes = set()
+                    retained = getattr(self.task, "_retained_background_sandbox", None)
                     for agent in agents_snapshot:
-                        if agent and agent.sandbox:
-                            sandbox = agent.sandbox
-                            # task_list tracks which root-tasks are using this sandbox.
-                            # Only cleanup when the current task id is no longer referenced.
-                            try:
-                                metadata = getattr(sandbox, "metadata", {})
-                                task_list = metadata.get("task_list", [])
-                                
-                                # If we can't find/understand task_list, fallback to original behavior.
-                                if not task_list:
-                                    await sandbox.cleanup()
+                        sandbox = getattr(agent, "sandbox", None)
+                        if sandbox is None or sandbox is retained or id(sandbox) in seen_sandboxes:
+                            continue
+                        seen_sandboxes.add(id(sandbox))
+                        try:
+                            release_ref = getattr(sandbox, "release_task_ref", None)
+                            if callable(release_ref):
+                                had_refs = sandbox.has_active_task_refs()
+                                remaining = release_ref(self.task.id)
+                                if (had_refs and remaining > 0) or sandbox.has_active_task_refs():
                                     continue
-
-                                # Remove current task id from task_list (dedup by deletion).
-                                task_id = self.task.id
-                                if task_id in task_list:
-                                    task_list.remove(task_id)
-                                if len(task_list) == 0:
-                                    await sandbox.cleanup()
-                                
-                            except asyncio.CancelledError as exc:
-                                deferred_cancel = deferred_cancel or exc
-                            except Exception as e:
-                                logger.warning(
-                                    f"Failed to manage sandbox cleanup for agent {agent.id() if hasattr(agent, 'id') else ''}: {e}"
-                                )
-                                # Keep the original semantics to avoid leaked resources.
-                                try:
-                                    await sandbox.cleanup()
-                                except asyncio.CancelledError as exc:
-                                    deferred_cancel = deferred_cancel or exc
-                                except BaseException as cleanup_exc:
-                                    cleanup_error = cleanup_error or cleanup_exc
-                                    logger.warning(
-                                        "Sandbox fallback cleanup failed: {}", cleanup_exc
-                                    )
+                            else:
+                                metadata = getattr(sandbox, "metadata", None) or {}
+                                task_list = metadata.get("task_list") or []
+                                if self.task.id in task_list:
+                                    task_list.remove(self.task.id)
+                                if task_list:
+                                    continue
+                            await sandbox.cleanup()
+                        except asyncio.CancelledError as exc:
+                            deferred_cancel = deferred_cancel or exc
+                        except BaseException as exc:
+                            cleanup_error = cleanup_error or exc
+                            logger.warning("Sandbox cleanup failed: {}", exc)
                     # Release trajectory storage to free memory; trajectories have already
                     # been persisted by _save_trajectories() before reaching this point.
                     self.context.trajectory_dataset = None

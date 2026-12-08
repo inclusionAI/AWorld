@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from inspect import isawaitable
 import json
@@ -13,6 +14,9 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlparse
 
+from aworld.core.async_subtask import SubTaskRegistry
+from aworld_gateway.async_push import AsyncPushBridge, ChannelReplyTarget, build_wakeup_delivery_id
+from aworld_gateway.async_push.types import OutboxMediaItem
 from aworld_gateway.channels.wechat.account_store import load_account
 from aworld_gateway.channels.wechat.context_token_store import ContextTokenStore
 from aworld_gateway.channels.wechat.media import (
@@ -38,11 +42,13 @@ from aworld_gateway.channels.wechat.media import (
     parse_aes_key,
     sanitize_filename,
 )
+from aworld_gateway.channels.wechat.session_state_store import WechatSessionStateStore
 from aworld_gateway.config import WechatChannelConfig
 from aworld_gateway.cron_push import CronPushBindingStore, CronPushBridge
 from aworld_gateway.logging import get_gateway_logger
-from aworld_gateway.router import SESSION_BINDING_CONVERSATION_ID_METADATA_KEY
+from aworld_gateway.router import GatewayRouter, SESSION_BINDING_CONVERSATION_ID_METADATA_KEY
 from aworld_gateway.types import InboundEnvelope
+from aworld_cli.commands.async_cmd import is_session_control_command
 from aworld_cli.steering import STEERING_CAPTURED_ACK
 from aworld_cli.core.command_bridge import CommandBridge
 
@@ -67,6 +73,7 @@ EP_GET_UPLOAD_URL = "ilink/bot/getuploadurl"
 DEDUP_MAX_SIZE = 1000
 LOG_TEXT_TRUNCATE_LIMIT = 300
 POLL_RETRY_DELAY_SECONDS = 2.0
+OUTBOX_RETRY_DELAY_SECONDS = 5.0
 MEDIA_DOWNLOAD_RETRY_ATTEMPTS = 3
 MEDIA_DOWNLOAD_RETRY_BASE_DELAY_SECONDS = 0.5
 MEDIA_DOWNLOAD_RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
@@ -415,6 +422,8 @@ class WechatConnector:
         self.started = False
         self._storage_root = storage_root or (Path.cwd() / ".aworld" / "gateway" / "wechat")
         self._token_store = ContextTokenStore(self._storage_root)
+        self._session_state_store = WechatSessionStateStore(self._storage_root)
+        self._async_push: AsyncPushBridge | None = None
         self._get_updates_func = get_updates_func or _default_get_updates
         self._send_message_func = send_message_func or _default_send_message
         self._download_media_func = download_media_func or _default_download_media
@@ -424,6 +433,7 @@ class WechatConnector:
         self._poll_session: object | None = None
         self._send_session: object | None = None
         self._poll_task: asyncio.Task[None] | None = None
+        self._outbox_retry_task: asyncio.Task[None] | None = None
         self._background_tasks: set[asyncio.Task[None]] = set()
         self._conversation_tails: dict[str, asyncio.Future[None]] = {}
         self._session_binding_conversation_ids: dict[str, str] = {}
@@ -466,10 +476,27 @@ class WechatConnector:
             f"cdn_base_url={self._cdn_base_url} storage_root={self._storage_root.resolve()}"
         )
         self._token_store.restore(self._account_id)
+        states = self._session_state_store.restore(self._account_id)
+        self._session_binding_conversation_ids = {
+            key: state.session_binding_conversation_id for key, state in states.items()
+            if state.session_binding_conversation_id is not None
+        }
         self._poll_session = self._build_session()
         self._send_session = self._build_session()
         await self._prepare_cron_runtime()
         self.started = True
+        self._async_push = getattr(self.router, "async_push_bridge", None) or AsyncPushBridge(
+            storage_dir=self._storage_root / "async_push",
+        )
+        self._async_push.register_channel_sender(
+            "wechat", account_id=self._account_id, send_chunk_func=self._send_outbox_chunk,
+            send_media_func=self._send_outbox_media, split_text_func=self._split_text,
+        )
+        for key, state in states.items():
+            for session_id, generation in state.retired_sessions.items():
+                self._isolate_retired_session(key, session_id, generation)
+        await self._flush_delivery_outbox()
+        self._outbox_retry_task = asyncio.create_task(self._retry_delivery_outbox())
         self._poll_connection_established = False
         self._poll_connection_healthy = False
         self._poll_task = asyncio.create_task(self._poll_loop())
@@ -481,6 +508,12 @@ class WechatConnector:
     async def stop(self) -> None:
         logger.info(f"WeChat connector stopping account={self._account_id}")
         self.started = False
+        if self._async_push is not None:
+            self._async_push.unregister_channel_sender("wechat", account_id=self._account_id)
+        if self._outbox_retry_task is not None:
+            self._outbox_retry_task.cancel()
+            await asyncio.gather(self._outbox_retry_task, return_exceptions=True)
+            self._outbox_retry_task = None
         if self._poll_task is not None:
             self._poll_task.cancel()
             try:
@@ -509,6 +542,35 @@ class WechatConnector:
         self._cron_scheduler_started_by_connector = False
         self._cron_scheduler = None
         logger.info(f"WeChat connector stopped account={self._account_id}")
+
+    async def _flush_delivery_outbox(self) -> None:
+        if self._async_push is not None:
+            await self._async_push.flush_pending(channel="wechat", account_id=self._account_id)
+
+    async def _retry_delivery_outbox(self) -> None:
+        while self.started:
+            await asyncio.sleep(OUTBOX_RETRY_DELAY_SECONDS)
+            try:
+                await self._flush_delivery_outbox()
+            except Exception:
+                logger.exception(f"WeChat outbox retry failed account={self._account_id}")
+
+    async def _send_outbox_chunk(self, target: ChannelReplyTarget, text: str, client_id: str) -> None:
+        context_token = self._token_store.get(
+            self._account_id, target.chat_id, conversation_type=target.conversation_type,
+        )
+        await self._send_text_chunk(
+            chat_id=target.chat_id, text=text, context_token=context_token, client_id=client_id,
+        )
+
+    async def _send_outbox_media(self, target: ChannelReplyTarget, item: OutboxMediaItem) -> None:
+        context_token = self._token_store.get(
+            self._account_id, target.chat_id, conversation_type=target.conversation_type,
+        )
+        await self._send_local_media(
+            chat_id=target.chat_id, context_token=context_token, client_id=item.client_id,
+            request=OutboundMediaRequest(Path(item.path), item.force_file_attachment, item.media_kind_override),
+        )
 
     async def _prepare_cron_runtime(self) -> None:
         try:
@@ -642,34 +704,38 @@ class WechatConnector:
         chat_id: str,
         text: str,
         context_token: str | None,
+        client_ids: Sequence[str] | None = None,
     ) -> dict[str, object]:
         last_result: dict[str, object] = {}
-        for chunk in self._split_text(text):
-            client_id = f"aworld-wechat-{uuid.uuid4().hex}"
-            try:
-                result = await self._send_message_func(
-                    session=self._send_session,
-                    base_url=self._base_url,
-                    token=self._token,
-                    to=chat_id,
-                    text=chunk,
-                    context_token=context_token,
-                    client_id=client_id,
-                )
-            except Exception:
-                logger.exception(
-                    "WeChat outbound text chunk failed "
-                    f"chat_id={chat_id} client_id={client_id} chars={len(chunk)}"
-                )
-                raise
-            if "client_id" not in result:
-                result["client_id"] = client_id
-            last_result = result
-            logger.info(
-                "WeChat outbound text chunk sent "
-                f"chat_id={chat_id} client_id={client_id} chars={len(chunk)}"
+        for index, chunk in enumerate(self._split_text(text)):
+            last_result = await self._send_text_chunk(
+                chat_id=chat_id, text=chunk, context_token=context_token,
+                client_id=client_ids[index] if client_ids is not None else f"aworld-wechat-{uuid.uuid4().hex}",
             )
         return last_result
+
+    async def _send_text_chunk(
+        self, *, chat_id: str, text: str, context_token: str | None, client_id: str,
+    ) -> dict[str, object]:
+        if not self.started or self._send_session is None:
+            raise RuntimeError("WeChat connector is not started.")
+        try:
+            result = await self._send_message_func(
+                session=self._send_session, base_url=self._base_url, token=self._token,
+                to=chat_id, text=text, context_token=context_token, client_id=client_id,
+            )
+        except Exception:
+            logger.exception(
+                "WeChat outbound text chunk failed "
+                f"chat_id={chat_id} client_id={client_id} chars={len(text)}"
+            )
+            raise
+        result.setdefault("client_id", client_id)
+        logger.info(
+            "WeChat outbound text chunk sent "
+            f"chat_id={chat_id} client_id={client_id} chars={len(text)}"
+        )
+        return result
 
     async def _send_local_media(
         self,
@@ -677,7 +743,10 @@ class WechatConnector:
         chat_id: str,
         request: OutboundMediaRequest,
         context_token: str | None,
+        client_id: str | None = None,
     ) -> dict[str, object]:
+        if not self.started or self._send_session is None:
+            raise RuntimeError("WeChat connector is not started.")
         logger.info(
             "WeChat outbound media upload starting "
             f"chat_id={chat_id} path={request.path} "
@@ -738,7 +807,7 @@ class WechatConnector:
                 force_file_attachment=request.force_file_attachment,
                 media_kind_override=request.media_kind_override,
             )
-            client_id = f"aworld-wechat-{uuid.uuid4().hex}"
+            client_id = client_id or f"aworld-wechat-{uuid.uuid4().hex}"
             result = await self._send_media_message_func(
                 session=self._send_session,
                 base_url=self._base_url,
@@ -772,10 +841,6 @@ class WechatConnector:
         if self._remember_seen_message_id(message_id):
             return
 
-        context_token = str(message.get("context_token") or "").strip()
-        if context_token:
-            self._token_store.set(self._account_id, sender_id, context_token)
-
         conversation_type, conversation_id = self._conversation_target(message, sender_id)
         if conversation_type == "group":
             if not self._is_group_allowed(conversation_id):
@@ -791,17 +856,26 @@ class WechatConnector:
             )
             return
 
+        context_token = str(message.get("context_token") or "").strip()
+        if context_token:
+            self._token_store.set(
+                self._account_id, conversation_id, context_token, conversation_type=conversation_type,
+            )
+        conversation_key = self._session_binding_key(
+            conversation_type=conversation_type, conversation_id=conversation_id,
+        )
         item_list = message.get("item_list") or []
         text = self._extract_text(item_list)
         if text.lower() in {command.lower() for command in NEW_SESSION_COMMANDS}:
-            self._rotate_session_binding_conversation_id(
-                conversation_type=conversation_type,
-                conversation_id=conversation_id,
+            previous = self._session_state_store.get(self._account_id, conversation_key)
+            rotated = self._session_state_store.rotate_generation(
+                self._account_id, conversation_type=conversation_type, conversation_id=conversation_id,
             )
-            self._clear_context_tokens_for_reset(
-                conversation_id=conversation_id,
-                sender_id=sender_id,
-            )
+            self._session_binding_conversation_ids[conversation_key] = rotated.session_binding_conversation_id
+            if previous.active_session_id:
+                self._isolate_retired_session(
+                    conversation_key, previous.active_session_id, previous.session_generation,
+                )
             await self.send_text(
                 chat_id=conversation_id,
                 text=NEW_SESSION_CONFIRMATION_TEXT,
@@ -844,19 +918,15 @@ class WechatConnector:
             f"attachments={len(attachments)} text={self._truncate_log_text(text, limit=LOG_TEXT_TRUNCATE_LIMIT)}"
         )
 
-        metadata: dict[str, Any] = {}
+        session_state = self._session_state_store.get(self._account_id, conversation_key)
+        metadata: dict[str, Any] = {"session_generation": session_state.session_generation}
         if attachments:
             metadata["attachments"] = attachments
             metadata["wechat_media"] = inbound_media["wechat_media"]
             metadata["multimodal_parts"] = inbound_media["multimodal_parts"]
         if inbound_media["attachment_failures"]:
             metadata["attachment_failures"] = inbound_media["attachment_failures"]
-        session_binding_conversation_id = self._session_binding_conversation_ids.get(
-            self._session_binding_key(
-                conversation_type=conversation_type,
-                conversation_id=conversation_id,
-            )
-        )
+        session_binding_conversation_id = session_state.session_binding_conversation_id
         if session_binding_conversation_id:
             metadata[SESSION_BINDING_CONVERSATION_ID_METADATA_KEY] = (
                 session_binding_conversation_id
@@ -874,6 +944,12 @@ class WechatConnector:
                 },
             )
 
+        router_kwargs = {}
+        if isinstance(self.router, GatewayRouter):
+            def record_resolved_session(session_id: str) -> None:
+                self._session_state_store.record_resolved_session_id(self._account_id, conversation_key, session_id)
+
+            router_kwargs["on_session_resolved"] = record_resolved_session
         outbound = await self.router.handle_inbound(
             InboundEnvelope(
                 channel="wechat",
@@ -889,6 +965,7 @@ class WechatConnector:
             ),
             channel_default_agent_id=self.config.default_agent_id,
             on_output=on_output,
+            **router_kwargs,
         )
         if self._should_suppress_auto_steer_reply(
             conversation_type=conversation_type,
@@ -1113,36 +1190,40 @@ class WechatConnector:
     def _session_binding_key(*, conversation_type: str, conversation_id: str) -> str:
         return f"{conversation_type}:{conversation_id}"
 
-    def _rotate_session_binding_conversation_id(
-        self,
-        *,
-        conversation_type: str,
-        conversation_id: str,
-    ) -> str:
-        session_binding_conversation_id = (
-            f"{conversation_id}:session:{uuid.uuid4().hex}"
-        )
-        self._session_binding_conversation_ids[
-            self._session_binding_key(
-                conversation_type=conversation_type,
-                conversation_id=conversation_id,
-            )
-        ] = session_binding_conversation_id
-        logger.info(
-            "WeChat session reset requested "
-            f"conversation={conversation_id} session_binding={session_binding_conversation_id}"
-        )
-        return session_binding_conversation_id
+    def _isolate_retired_session(self, conversation_key: str, session_id: str, generation: int) -> None:
+        bridge = self._async_push
+        if bridge is None:
+            return
+        registry = SubTaskRegistry.for_workspace(bridge.workspace_path)
+        if not self.config.allow_cross_generation_subtasks:
+            registry.register_stale_generation_notifier(session_id, None)
+            registry.cancel_generation(session_id, max_generation=generation)
+            return
 
-    def _clear_context_tokens_for_reset(
-        self,
-        *,
-        conversation_id: str,
-        sender_id: str,
-    ) -> None:
-        self._token_store.delete(self._account_id, sender_id)
-        if conversation_id != sender_id:
-            self._token_store.delete(self._account_id, conversation_id)
+        conversation_type, conversation_id = conversation_key.split(":", 1)
+        account_id = self._account_id
+
+        async def notify(record, envelope) -> None:
+            target = ChannelReplyTarget.from_dict(record.reply_target) if record.reply_target else (
+                bridge.binding_store.resolve_target(session_id=session_id, sub_task_id=record.sub_task_id)
+            )
+            if target is None:
+                target = ChannelReplyTarget(
+                    "wechat", account_id, conversation_type, conversation_id,
+                    session_id=session_id, session_generation=generation,
+                )
+            answer = envelope.summary or envelope.error or envelope.status
+            await bridge.enqueue_and_deliver(
+                delivery_id=build_wakeup_delivery_id(session_id, ["stale", envelope.envelope_id]),
+                target=target, text=f"[旧会话任务 #{record.sub_task_id}]\n{answer}",
+                media_requests=[
+                    OutboundMediaRequest(path) for ref in envelope.artifact_refs
+                    if (path := extract_local_file_path(ref)) is not None
+                ],
+            )
+
+        registry.register_stale_generation_notifier(session_id, notify)
+        registry.retire_generation(session_id, max_generation=generation)
 
     @staticmethod
     def _optional_env(name: str | None) -> str:
@@ -1156,8 +1237,12 @@ class WechatConnector:
         return [line.strip() for line in text.splitlines() if line.strip()] or [text]
 
     @staticmethod
-    def _conversation_target(message: dict[str, Any], sender_id: str) -> tuple[str, str]:
-        room_id = str(message.get("room_id") or message.get("chat_room_id") or "").strip()
+    def _extract_room_id(message: Mapping[str, Any]) -> str:
+        return str(message.get("room_id") or message.get("chat_room_id") or message.get("roomid") or "").strip()
+
+    @staticmethod
+    def _conversation_target(message: Mapping[str, Any], sender_id: str) -> tuple[str, str]:
+        room_id = WechatConnector._extract_room_id(message)
         if room_id:
             return "group", room_id
         return "dm", sender_id
@@ -1261,7 +1346,11 @@ class WechatConnector:
         logger.info(f"WeChat poll loop stopped account={self._account_id}")
 
     def _schedule_message(self, message: dict[str, Any]) -> None:
-        conversation_key = self._conversation_key_for_message(message)
+        text = self._extract_text(message.get("item_list") or []).strip()
+        if text.lower() in NEW_SESSION_COMMANDS or is_session_control_command(text):
+            conversation_key = None
+        else:
+            conversation_key = self._conversation_key_for_message(message)
         task = asyncio.create_task(
             self._process_message_serialized(conversation_key, message)
         )
@@ -1314,7 +1403,7 @@ class WechatConnector:
         return POLL_RETRY_DELAY_SECONDS
 
     def _conversation_key_for_message(self, message: dict[str, Any]) -> str | None:
-        room_id = str(message.get("roomid") or "").strip()
+        room_id = self._extract_room_id(message)
         if room_id:
             return f"group:{room_id}"
         sender_id = str(message.get("from_user_id") or "").strip()

@@ -179,6 +179,8 @@ class CliRuntime(BaseCliRuntime):
         fail_on_missing_agent: bool = False,
         self_evolve_config=None,
         skill_paths: Optional[List[str]] = None,
+        cli_async_mode: str | None = None,
+        one_shot_host: bool = False,
     ):
         """
         Initialize CLI Runtime.
@@ -211,6 +213,9 @@ class CliRuntime(BaseCliRuntime):
         self._resume_cwd = resume_cwd
         self._fail_on_missing_agent = fail_on_missing_agent
         self._self_evolve_config = self_evolve_config
+        self._cli_async_mode = cli_async_mode
+        self._one_shot_host = one_shot_host
+        self._session_async_modes: dict[str, str] = {}
         self.runtime_skill_paths = tuple(
             dict.fromkeys(
                 str(Path(item).expanduser().absolute())
@@ -498,7 +503,12 @@ class CliRuntime(BaseCliRuntime):
                 isolated_candidate_skill_paths=list(
                     self.isolated_candidate_skill_paths
                 ),
+                cli_async_mode=self._cli_async_mode,
+                one_shot_host=self._one_shot_host,
+                agent_enable_async=local_agent.enable_async,
+                async_session_store=self._session_store,
             )
+            executor._session_async_modes = self._session_async_modes
             self._annotate_executor_source(executor, source_info)
             return executor
             

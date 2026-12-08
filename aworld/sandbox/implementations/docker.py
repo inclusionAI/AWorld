@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional
 
@@ -62,8 +63,8 @@ _OPAQUE_SHELL_ACTIONS = {"run_code", "execute_command", "mcp_execute_command"}
 class DockerSandbox(Sandbox):
     """Attach an AWorld sandbox to an already-running local Docker container.
 
-    The container lifecycle remains owned by the caller. ``cleanup()`` only closes
-    AWorld's host-side MCP bridge; it never stops or removes the container.
+    The caller owns the container lifecycle. AWorld owns the local MCP bridge
+    and the checkpoint files and images registered with this instance.
     """
 
     def __init__(
@@ -144,6 +145,9 @@ class DockerSandbox(Sandbox):
         if artifact_directory:
             resolved_artifact_directory = str(Path(artifact_directory).expanduser().resolve())
             Path(resolved_artifact_directory).mkdir(parents=True, exist_ok=True)
+        self._max_inline_output_bytes = max_inline_output_bytes
+        self._output_head_bytes = effective_head_bytes
+        self._artifact_directory = resolved_artifact_directory
 
         bridge_env = get_server_env()
         bridge_env.update(
@@ -212,6 +216,63 @@ class DockerSandbox(Sandbox):
         self._env_type = SandboxEnvType.DOCKER
         self._metadata.update(docker_metadata)
         self._metadata["env_type"] = SandboxEnvType.DOCKER
+
+    def supports_remote_attach(self) -> bool:
+        return True
+
+    def get_attach_descriptor(self) -> dict[str, Any]:
+        descriptor = {
+            "provider": "docker",
+            "sandbox_id": self.sandbox_id,
+            "container": self.container,
+            "docker_binary": self.docker_binary,
+            "workdir": self.container_workdir,
+            "allowed_directories": list(self.allowed_directories),
+            "shell": self.container_shell,
+            "max_inline_output_bytes": self._max_inline_output_bytes,
+            "output_head_bytes": self._output_head_bytes,
+            "artifact_directory": self._artifact_directory,
+            "tracked_artifact_paths": list(self.tracked_artifact_paths),
+        }
+        if self.checkpoint_directory is not None:
+            descriptor["checkpoint_directory"] = str(self.checkpoint_directory)
+        if self.destructive_checkpoint:
+            descriptor["destructive_checkpoint"] = True
+        if self._checkpoint_files or self._checkpoint_images:
+            descriptor["checkpoints"] = {
+                "archives": sorted(path.name for path in self._checkpoint_files),
+                "images": sorted(self._checkpoint_images),
+            }
+        return descriptor
+
+    @classmethod
+    def from_attach_descriptor(
+        cls, descriptor: Mapping[str, Any], **overrides: Any,
+    ) -> DockerSandbox:
+        if descriptor.get("provider") != "docker":
+            raise ValueError("Expected a Docker sandbox attach descriptor")
+        options = {
+            key: descriptor[key]
+            for key in (
+                "sandbox_id", "container", "docker_binary", "workdir", "allowed_directories",
+                "shell", "max_inline_output_bytes", "output_head_bytes", "artifact_directory",
+                "tracked_artifact_paths", "checkpoint_directory", "destructive_checkpoint",
+            )
+            if key in descriptor
+        }
+        options["container"] = descriptor["container"]
+        checkpoints = descriptor.get("checkpoints", {})
+        archives = checkpoints.get("archives", [])
+        images = checkpoints.get("images", [])
+        if any(not re.fullmatch(r"[0-9a-f]{32}\.tar", name) for name in archives):
+            raise ValueError("Invalid Docker checkpoint archive name")
+        if any(not re.fullmatch(r"sha256:[0-9a-f]{64}", name) for name in images):
+            raise ValueError("Invalid Docker checkpoint image identity")
+        sandbox = cls(**{**options, **overrides})
+        if sandbox.checkpoint_directory is not None:
+            sandbox._checkpoint_files.update(sandbox.checkpoint_directory / name for name in archives)
+        sandbox._checkpoint_images.update(images)
+        return sandbox
 
     @staticmethod
     def _action_value(action: Any, name: str, default: Any = None) -> Any:
@@ -1040,9 +1101,9 @@ class DockerSandbox(Sandbox):
         """Detach AWorld without changing the externally-owned container."""
         return True
 
-    async def cleanup(self) -> None:
+    async def destroy(self) -> bool:
         try:
-            await super().cleanup()
+            return await super().destroy()
         finally:
             for archive in tuple(self._checkpoint_files):
                 archive.unlink(missing_ok=True)

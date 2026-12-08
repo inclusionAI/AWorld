@@ -13,6 +13,12 @@ from aworld.config.conf import TaskConfig
 from aworld.agents.llm_agent import Agent
 from aworld.core.agent.base import BaseAgent
 from aworld.core.agent.swarm import Swarm
+from aworld.core.async_policy import (
+    bind_effective_async_policy,
+    get_agent_async_config,
+    get_swarm_async_agent,
+    resolve_effective_async_policy,
+)
 from aworld.core.common import Config, StreamingMode
 from aworld.core.context.amni.config import AmniContextConfig
 from aworld.core.event.base import Message
@@ -141,7 +147,8 @@ class Runners:
             session_id: str = None,
             run_conf: RunConfig = None,
             *,
-            timeout: float | None = None
+            timeout: float | None = None,
+            enable_async: Optional[bool] = None,
     ) -> TaskResponse:
         return sync_exec(
             Runners.run,
@@ -151,7 +158,9 @@ class Runners:
             tool_names=tool_names,
             session_id=session_id,
             timeout=timeout,
-            run_conf=run_conf
+            run_conf=run_conf,
+            one_shot_host=True,
+            enable_async=enable_async,
         )
 
     @staticmethod
@@ -163,7 +172,9 @@ class Runners:
             session_id: str = None,
             run_conf: RunConfig = None,
             *,
-            timeout: float | None = None
+            timeout: float | None = None,
+            one_shot_host: bool = False,
+            enable_async: Optional[bool] = None,
     ) -> TaskResponse:
         """Run agent directly with input and tool names.
 
@@ -192,7 +203,25 @@ class Runners:
         task = Task(input=input, swarm=swarm, tool_names=tool_names,
                     event_driven=swarm.event_driven, session_id=session_id,
                     timeout=timeout)
-        res = await Runners.run_task(task, run_conf=run_conf)
+        if one_shot_host:
+            from aworld.runners.task_runner import TaskRunner
+
+            root_agent = agent if agent is not None else get_swarm_async_agent(swarm)
+            policy = resolve_effective_async_policy(
+                one_shot_host=True,
+                enable_async=enable_async,
+                agent_enable_async=getattr(root_agent, "enable_async", None),
+                async_config=get_agent_async_config(root_agent),
+            )
+            task.context = await TaskRunner.build_context(task)
+            bind_effective_async_policy(task.context, policy)
+        try:
+            res = await Runners.run_task(task, run_conf=run_conf)
+        finally:
+            if one_shot_host and policy.drain_before_exit:
+                from aworld.core.tool.builtin.spawn_subagent_tool import drain_background_subagents
+
+                await drain_background_subagents(task)
         return res.get(task.id)
 
     @staticmethod

@@ -88,6 +88,8 @@ class LocalAgent(BaseModel):
     metadata: dict = None
     """Additional metadata dictionary for agent information (e.g., version, creator, etc.)."""
 
+    enable_async: Optional[bool] = None
+
     hooks: Optional[List[str]] = Field(default=None, description="Executor hooks configuration")
     """Executor hooks configuration.
 
@@ -606,7 +608,8 @@ def agent(
     metadata: Optional[dict] = None,
     hooks: Optional[List[str]] = None,
     register_dir: Optional[str] = None,
-    unique: bool = False
+    unique: bool = False,
+    enable_async: Optional[bool] = None,
 ) -> Callable:
     """Decorator for registering LocalAgent instances.
 
@@ -774,14 +777,15 @@ def agent(
         # Use the wrapper function as swarm factory
         local_agent = LocalAgent(
             name=name,
-            desc=desc,
+            desc=desc if desc is not None else name,
             swarm=swarm_wrapper,  # Use the wrapper function as swarm factory
             context_config=context_config or AmniConfigFactory.create(),
             metadata=metadata or {"creator": "aworld-cli", "version": "1.0.0"},
             hooks=hooks,
             register_dir=func_register_dir,
             path=func_path,
-            unique=unique
+            unique=unique,
+            enable_async=enable_async,
         )
 
         logger.info(f"Registering agent: {local_agent.name}")

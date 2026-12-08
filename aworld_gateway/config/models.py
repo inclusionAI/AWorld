@@ -18,6 +18,7 @@ class GatewayServerConfig(StrictConfigModel):
 class BaseChannelConfig(StrictConfigModel):
     enabled: bool = False
     default_agent_id: Optional[str] = None
+    enable_async: Optional[bool] = None
 
 
 class TelegramChannelConfig(BaseChannelConfig):
@@ -45,6 +46,7 @@ class WechatChannelConfig(BaseChannelConfig):
     group_allow_from: list[str] = Field(default_factory=list)
     split_multiline_messages: bool = False
     auto_steer_while_running: bool = True
+    allow_cross_generation_subtasks: bool = False
 
 
 class WecomChannelConfig(BaseChannelConfig):
