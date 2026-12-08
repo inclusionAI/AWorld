@@ -13,7 +13,7 @@ import uuid
 from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime
-from inspect import Parameter, signature
+from inspect import Parameter, isawaitable, signature
 from pathlib import Path
 from time import monotonic
 from typing import Optional, List, Dict, Any, Union
@@ -46,6 +46,7 @@ from aworld.core.async_policy import (
     get_swarm_async_agent,
     resolve_effective_async_policy,
 )
+from aworld.core.async_subtask import SubTaskRegistry, persist_subtask_notifications
 from aworld.core.tool.builtin.spawn_subagent_tool import drain_background_subagents
 from aworld.logs.util import logger, summarize_llm_payload_for_log, summarize_tool_calls_for_log
 from aworld.runner import Runners
@@ -268,7 +269,9 @@ class LocalAgentExecutor(BaseAgentExecutor):
         from aworld_cli.core.background_task_manager import BackgroundTaskManager
         self.background_task_manager = BackgroundTaskManager(
             session_id=self.session_id,
-            console=self.console
+            console=self.console,
+            workspace_path=getattr(self, "_working_directory", None) or os.getcwd(),
+            executor=self,
         )
         self._last_task_progress_hook_at: float | None = None
         self._resume_context_checkpoint_once = False
@@ -1370,6 +1373,88 @@ class LocalAgentExecutor(BaseAgentExecutor):
         return task
 
     async def chat(
+        self,
+        message: Union[str, tuple[str, List[str]]],
+        requested_skill_names: Optional[List[str]] = None,
+    ) -> str:
+        if getattr(self, "_parent_turn_managed", False):
+            return await self._chat_with_goal(message, requested_skill_names)
+        workspace = getattr(self, "_working_directory", None) or os.getcwd()
+        registry = SubTaskRegistry.for_workspace(workspace)
+        session_id = self.session_id
+        async with registry.parent_turn(session_id):
+            policy = await self.resolve_session_async_policy(session_id)
+            registry.register_wakeup_handler(
+                session_id, self.run_subtask_wakeup,
+                enabled=policy.enabled and policy.enable_wakeup_merge and not policy.one_shot_host,
+            )
+            return await self._chat_with_goal(message, requested_skill_names)
+
+    async def run_subtask_wakeup(self, session_id, envelopes, *, on_answer=None) -> str:
+        """Run one synthesis turn on the latest committed parent context."""
+        from aworld.core.context.amni import get_context_manager
+
+        prompt = "Synthesize the completed background subtask results for the user."
+        task = await self._build_task(prompt, session_id=session_id)
+        context = task.context
+        if context.resume_outcome.status == "invalid":
+            raise RuntimeError(context.resume_outcome.warning)
+        agent = get_swarm_async_agent(task.swarm)
+        context._subtask_wakeup_notifications = await persist_subtask_notifications(
+            envelopes, session_id=session_id, user_id=context.user_id,
+            agent_id=context.task_input_object.agent_id or agent.id(),
+            agent_name=agent.name(), task_id=task.id,
+        )
+        try:
+            responses = await Runners.run_task(task)
+            response = responses.get(task.id)
+            if response is None or not response.success or task.task_status in {
+                TaskStatusValue.INTERRUPTED, TaskStatusValue.CANCELLED, TaskStatusValue.TIMEOUT,
+            }:
+                raise RuntimeError(getattr(response, "msg", None) or "Subtask wake-up turn failed")
+        except BaseException:
+            await finalize_interrupted_run(task, reason="subtask_wakeup_failed")
+            raise
+        answer = str(getattr(response.answer, "content", response.answer) or "")
+        if answer and not context.task_output:
+            context.task_output = answer
+        commit = asyncio.create_task(get_context_manager().save_context(context))
+        try:
+            checkpoint = await asyncio.shield(commit)
+        except asyncio.CancelledError:
+            # The lease follows the committed checkpoint outcome even if the
+            # host starts shutting down while the write is in flight.
+            checkpoint = await commit
+        if checkpoint is None:
+            raise RuntimeError("Subtask wake-up turn did not commit a checkpoint")
+
+        # The checkpoint is already committed. Transcript or output errors
+        # must not cause the mailbox to replay the completed synthesis turn.
+        try:
+            store = self._session_store()
+            self._record_session_turn(task, prompt, store)
+            CliSessionTranscript(root=store.root, use_runtime_state=True).record_turn(
+                session_id=session_id, user_input=prompt, assistant_output=answer,
+                agent_name=agent.name(), task_id=task.id,
+            )
+            store.patch_session_metadata(
+                session_id, checkpoint_version=checkpoint.version,
+                checkpoint_scope_id=context.task_input_object.checkpoint_scope.scope_id,
+                **(checkpoint.metadata.resume_manifest or {}),
+            )
+            if on_answer is not None:
+                emitted = on_answer(answer)
+                if isawaitable(emitted):
+                    await emitted
+            elif self._active_steering_event_mode_enabled():
+                self._emit_active_steering_message(text=answer, agent_name=agent.name())
+            elif self.console is not None and answer:
+                self.console.print(Text(answer))
+        except (Exception, asyncio.CancelledError) as exc:
+            logger.warning(f"Could not publish committed subtask wake-up for {session_id}: {exc}")
+        return answer
+
+    async def _chat_with_goal(
         self,
         message: Union[str, tuple[str, List[str]]],
         requested_skill_names: Optional[List[str]] = None,

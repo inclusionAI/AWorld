@@ -23,16 +23,20 @@ def cli_async_mode(args) -> str | None:
 
 def cancel_background_subagent_command(context: CommandContext) -> str | None:
     args = context.user_args.split()
-    if len(args) != 2 or args[0] != "cancel" or not context.session_id:
+    if not args or args[0] != "cancel" or not context.session_id or context.background_task_manager:
+        return None
+    task_ids = [item for item in args[1:] if item not in {"--yes", "-y"}]
+    if len(task_ids) != 1:
         return None
     from aworld.core.tool.builtin.spawn_subagent_tool import cancel_session_background_subagent
 
-    result = cancel_session_background_subagent(context.session_id, args[1])
+    task_id = task_ids[0]
+    result = cancel_session_background_subagent(context.session_id, task_id, workspace_path=context.cwd)
     if result is None:
         return None
     if result:
-        return f"Cancelled background subagent task {args[1]}."
-    return f"Background subagent task {args[1]} has already finished."
+        return f"Cancelled background subagent task {task_id}."
+    return f"Background subagent task {task_id} has already finished."
 
 
 def is_async_session_command(text: str) -> bool:

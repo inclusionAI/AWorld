@@ -6,11 +6,12 @@ import io
 import json
 import os
 import sys
-from inspect import Parameter, signature
+from inspect import Parameter, isawaitable, signature
 from pathlib import Path
 from typing import Any
 
 from rich.console import Console
+from aworld.core.async_subtask import SubTaskRegistry
 from aworld.core.common import TaskStatusValue
 from aworld.core.context.session_resume import finalize_interrupted_run
 from aworld.logs.util import logger
@@ -137,7 +138,11 @@ class AcpExecutorOutputBridge:
         self._cli_async_mode = cli_mode
         self._session_async_modes: dict[str, str] = {}
         self._async_session_store = CliSessionStore()
+        self._wakeup_output = None
         self._emit_bootstrap_warnings()
+
+    def set_wakeup_output(self, callback) -> None:
+        self._wakeup_output = callback
 
     def _steering_for_record(self, record: AcpSessionRecord) -> SteeringCoordinator:
         workspace = Path(record.cwd).expanduser().resolve()
@@ -172,7 +177,10 @@ class AcpExecutorOutputBridge:
         executor = None
         cancelled = False
         restore_sandbox_state = lambda: None
+        registry = SubTaskRegistry.for_workspace(record.cwd)
+        stack = contextlib.AsyncExitStack()
         try:
+            await stack.enter_async_context(registry.parent_turn(record.aworld_session_id))
             agent = await self._resolve_agent()
             if agent is None:
                 raise ValueError(
@@ -185,6 +193,29 @@ class AcpExecutorOutputBridge:
                 record=record,
             )
             swarm = getattr(executor, "swarm", None)
+            resolve_policy = getattr(executor, "resolve_session_async_policy", None)
+            if callable(resolve_policy) and callable(getattr(executor, "run_subtask_wakeup", None)):
+                policy = await resolve_policy(record.aworld_session_id)
+
+                async def wakeup(session_id, envelopes):
+                    wakeup_executor, restore = await self._create_executor(agent=agent, record=record)
+
+                    async def emit(answer):
+                        if self._wakeup_output is not None:
+                            result = self._wakeup_output(record.acp_session_id, answer)
+                            if isawaitable(result):
+                                await result
+
+                    try:
+                        with temporary_tool_filter(wakeup_executor.swarm, allowed_tools):
+                            await wakeup_executor.run_subtask_wakeup(session_id, envelopes, on_answer=emit)
+                    finally:
+                        restore()
+
+                registry.register_wakeup_handler(
+                    record.aworld_session_id, wakeup,
+                    enabled=policy.enabled and policy.enable_wakeup_merge and not policy.one_shot_host,
+                )
             with temporary_tool_filter(swarm, allowed_tools):
                 current_prompt = prompt_text
                 while True:
@@ -311,14 +342,19 @@ class AcpExecutorOutputBridge:
                     )
                     current_prompt = follow_up_prompt
         finally:
-            steering.end_task(record.aworld_session_id, clear_pending=cancelled)
-            if executor is not None:
-                cleanup = getattr(executor, "cleanup_resources", None)
-                if callable(cleanup):
-                    cleanup_result = cleanup()
-                    if asyncio.iscoroutine(cleanup_result):
-                        await cleanup_result
-            restore_sandbox_state()
+            try:
+                steering.end_task(record.aworld_session_id, clear_pending=cancelled)
+                if executor is not None:
+                    cleanup = getattr(executor, "cleanup_resources", None)
+                    if callable(cleanup):
+                        cleanup_result = cleanup()
+                        if asyncio.iscoroutine(cleanup_result):
+                            await cleanup_result
+            finally:
+                try:
+                    restore_sandbox_state()
+                finally:
+                    await stack.aclose()
 
     @staticmethod
     async def _finalize_cancelled_stream(*, executor, task, outputs, prompt, partial_answer) -> None:
@@ -612,6 +648,15 @@ class AcpStdioServer:
         self._installed_notification_sink = None
         self._installed_progress_sink = None
         self._session_update_method = "sessionUpdate"
+        set_wakeup_output = getattr(self._output_bridge, "set_wakeup_output", None)
+        if callable(set_wakeup_output):
+            set_wakeup_output(self._emit_subtask_wakeup)
+
+    async def _emit_subtask_wakeup(self, session_id: str, answer: str) -> None:
+        if answer:
+            await self._write_session_update_for_session(
+                session_id, {"sessionUpdate": "agent_message_chunk", "content": {"text": answer}},
+            )
 
     async def run(self) -> int:
         pending_requests: set[asyncio.Task[Any]] = set()

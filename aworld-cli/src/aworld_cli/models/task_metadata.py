@@ -66,6 +66,9 @@ class TaskMetadata:
 
     # File persistence
     output_file: Optional[str] = None  # Path to output log file
+    origin_source: str = "cli_dispatch"
+    checkpoint_version: int | None = None
+    root_session_id: str | None = None
 
     def to_dict(self) -> dict:
         """
@@ -84,6 +87,9 @@ class TaskMetadata:
             "result": self.result,
             "error": self.error,
             "output_file": self.output_file,
+            "origin_source": self.origin_source,
+            "checkpoint_version": self.checkpoint_version,
+            "root_session_id": self.root_session_id,
         }
 
     @classmethod
@@ -104,6 +110,9 @@ class TaskMetadata:
             result=data.get("result"),
             error=data.get("error"),
             output_file=data.get("output_file"),
+            origin_source=data.get("origin_source", "cli_dispatch"),
+            checkpoint_version=data.get("checkpoint_version"),
+            root_session_id=data.get("root_session_id"),
         )
 
     @staticmethod
@@ -144,4 +153,4 @@ class TaskMetadata:
         Returns:
             True if task is completed/failed/cancelled/interrupted/timeout, False otherwise
         """
-        return self.status in ('completed', 'failed', 'cancelled', 'interrupted', 'timeout')
+        return self.status in ('completed', 'failed', 'cancelled', 'interrupted', 'timeout', 'paused')

@@ -43,6 +43,7 @@ from aworld.core.async_policy import (
     get_agent_async_policy,
     get_effective_async_policy,
 )
+from aworld.core.async_subtask import SessionMailbox, reconcile_mailbox_to_memory
 from aworld.core.common import (
     ActionResult,
     Observation,
@@ -4367,17 +4368,26 @@ class LLMAgent(BaseAgent[Observation, List[ActionModel]]):
             )
 
         memory = MemoryFactory.instance()
+        context = message.context
+        resume = getattr(context, "resume_outcome", None)
+        aliases = (getattr(context, "session_memory_agent_ids", None) or {}).get(self.name(), [self.id()])
         # from memory get last n messages
-        filters = self._build_memory_filters(message.context)
+        filters = self._build_memory_filters(context)
         # load pending message
+        promoted = []
         try:
-            pending_filters = self._build_memory_filters(message.context)
-            pending_filters["memory_type"] = "pending"
-            pending_items = memory.memory_store.get_all(pending_filters)
-            if pending_items:
-                for pending_item in pending_items:
+            pending_filters = {**filters, "memory_type": "pending"}
+            if resume is not None and resume.history_source:
+                pending_filters.update(session_id=context.session_id, user_id=context.user_id)
+                pending_filters.pop("task_id", None)
+            pending_agents = aliases if resume is not None and resume.history_source else [self.id()]
+            for agent_id in pending_agents:
+                pending_filters["agent_id"] = agent_id
+                for pending_item in memory.memory_store.get_all(pending_filters) or []:
                     pending_item.created_at = datetime.now().isoformat()
                     pending_item.memory_type = "message"
+                    memory.update(pending_item)
+                    promoted.append(pending_item)
         except Exception as e:
             logger.warning(f"Agent {self.id()} load pending message error: {e}")
 
@@ -4387,9 +4397,20 @@ class LLMAgent(BaseAgent[Observation, List[ActionModel]]):
                 message.context.get_config().get_agent_context_config(self.id())
             )
             agent_memory_config = agent_context_config.to_memory_config()
-        resume = getattr(message.context, "resume_outcome", None)
+        session_id = getattr(context, "session_id", None)
+        mailbox_notifications = getattr(context, "_subtask_wakeup_notifications", ())
+        if session_id and "__sub__" not in session_id:
+            workspace_path = getattr(context, "workspace_path", None)
+            policy = get_effective_async_policy(context)
+            if (policy and policy.enabled) or SessionMailbox(workspace_path).path_for(session_id).is_file():
+                delivered = await reconcile_mailbox_to_memory(
+                    workspace_path, session_id, getattr(context, "user_id", None) or "user",
+                    self.id(), self.name(), getattr(context, "task_id", None),
+                    session_generation=getattr(context, "session_generation", None),
+                    memory=memory, memory_config=agent_memory_config,
+                )
+                mailbox_notifications = (*mailbox_notifications, *delivered)
         if resume is not None and resume.history_source == "memory_store":
-            aliases = message.context.session_memory_agent_ids.get(self.name(), [self.id()])
             histories = read_session_memory(
                 memory, session_id=message.context.session_id, user_id=message.context.user_id,
                 agent_ids=aliases,
@@ -4410,7 +4431,11 @@ class LLMAgent(BaseAgent[Observation, List[ActionModel]]):
                 filters=filters,
                 agent_memory_config=agent_memory_config,
             )
-        histories = causalize_memory_history(histories or [])
+        histories = histories or []
+        if promoted:
+            history_ids = {item.id for item in histories}
+            histories = [*histories, *(item for item in promoted if item.id not in history_ids)]
+        histories = causalize_memory_history(histories)
         if histories:
             tool_calls_map = {}
             tool_artifact_map = {}
@@ -4622,6 +4647,9 @@ class LLMAgent(BaseAgent[Observation, List[ActionModel]]):
             include_internal_occurrence_ids=track_occurrences,
         )
         messages = self._prepend_task_input_messages(messages, message.context)
+        for _, notification in mailbox_notifications:
+            if not any(item.get("role") == "user" and item.get("content") == notification for item in messages):
+                messages.append({"role": "user", "content": notification})
         if defer_adaptive_projection:
             return messages
         return self._finalize_adaptive_memory_projection(messages, message.context)

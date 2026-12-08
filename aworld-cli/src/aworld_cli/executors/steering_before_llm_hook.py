@@ -1,5 +1,6 @@
 from collections import Counter
 
+from aworld.core.async_subtask import SessionMailbox, reconcile_mailbox_to_memory
 from aworld.core.context.compiler import ContextObservationSidecar
 from aworld.core.event.base import Message
 from aworld.memory.main import MemoryFactory
@@ -16,7 +17,7 @@ class SteeringBeforeLlmHook(PreLLMCallHook):
     async def exec(self, message: Message, context=None) -> Message:
         steering = getattr(context, "_aworld_cli_steering", None) if context is not None else None
         session_id = getattr(context, "session_id", None) if context is not None else None
-        if steering is None or not session_id:
+        if not session_id:
             return message
 
         payload = message.payload if isinstance(message.payload, dict) else {}
@@ -31,7 +32,8 @@ class SteeringBeforeLlmHook(PreLLMCallHook):
         if isinstance(existing_update, dict) and "messages" in existing_update:
             payload = existing_update
         updated_messages = list(payload.get("messages") or [])
-        drained = steering.drain_for_checkpoint(session_id)
+        await self._project_mailbox(message, context, session_id, updated_messages)
+        drained = steering.drain_for_checkpoint(session_id) if steering is not None else []
         if not drained:
             return message
 
@@ -53,7 +55,7 @@ class SteeringBeforeLlmHook(PreLLMCallHook):
                 retry_committed(session_id, drained)
             raise
 
-        message.headers["updated_input"] = {"messages": updated_messages}
+        message.headers["updated_input"] = {**payload, "messages": updated_messages}
         message.headers["_aworld_steering_projected_ids"] = list(projected_ids)
         log_applied_steering_event(
             workspace_path=getattr(context, "workspace_path", None),
@@ -87,7 +89,7 @@ class SteeringBeforeLlmHook(PreLLMCallHook):
         return message
 
     @staticmethod
-    async def _persist_steering(context, session_id, items, messages) -> set[str]:
+    def _memory_identity(context):
         get_task = getattr(context, "get_task", None)
         task = get_task() if callable(get_task) else None
         task_id = getattr(task, "id", None) or getattr(context, "task_id", None)
@@ -106,11 +108,45 @@ class SteeringBeforeLlmHook(PreLLMCallHook):
         root_id = root_id() if callable(root_id) else root_id
         task_input = getattr(context, "task_input_object", None)
         agent_id = agent_id or getattr(task_input, "agent_id", None) or root_id
-        if not agent_id or not task_id:
-            return set()
         if not agent_name and agent_id == root_id:
             agent_name = getattr(root_agent, "name", None)
             agent_name = agent_name() if callable(agent_name) else agent_name
+        return task_id, user_id, agent_id, agent_name or agent_id
+
+    async def _project_mailbox(self, message, context, session_id, messages):
+        if "__sub__" in session_id:
+            return
+        workspace_path = getattr(context, "workspace_path", None)
+        if not SessionMailbox(workspace_path).path_for(session_id).is_file():
+            return
+        task_id, user_id, agent_id, agent_name = self._memory_identity(context)
+        if not agent_id or not task_id:
+            return
+        delivered = await reconcile_mailbox_to_memory(
+            workspace_path, session_id, user_id, agent_id, agent_name, task_id,
+            session_generation=getattr(context, "session_generation", None),
+        )
+        if not delivered:
+            return
+        projected = set(message.headers.get("_aworld_mailbox_projected_ids") or ())
+        for envelope, notification in delivered:
+            if envelope.envelope_id not in projected and not any(
+                item.get("role") == "user" and item.get("content") == notification
+                for item in messages
+            ):
+                messages.append({"role": "user", "content": notification})
+            projected.add(envelope.envelope_id)
+        update = message.headers.get("updated_input")
+        if not isinstance(update, dict):
+            update = message.payload
+        message.headers["updated_input"] = {**update, "messages": messages}
+        message.headers["_aworld_mailbox_projected_ids"] = sorted(projected)
+
+    @staticmethod
+    async def _persist_steering(context, session_id, items, messages) -> set[str]:
+        task_id, user_id, agent_id, agent_name = SteeringBeforeLlmHook._memory_identity(context)
+        if not agent_id or not task_id:
+            return set()
 
         memory = MemoryFactory.instance()
         aliases = getattr(context, "session_memory_agent_ids", None) or {}

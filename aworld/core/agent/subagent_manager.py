@@ -614,13 +614,15 @@ class SubagentManager:
         # build_sub_context creates a deep copy with isolated token tracking
         # Allow overriding sub_task_id (e.g., for background tasks to ensure ID consistency)
         sub_task_id = kwargs.get('sub_task_id', f"{name}_{uuid.uuid4().hex}")
-        sub_context = await current_context.build_sub_context(
-            sub_task_content=directive,
-            sub_task_id=sub_task_id,
-            task_type=task_type
-        )
+        background = task_type == "background"
+        if not background:
+            sub_context = await current_context.build_sub_context(
+                sub_task_content=directive,
+                sub_task_id=sub_task_id,
+                task_type=task_type,
+            )
         policy = get_effective_async_policy(current_context)
-        if policy is not None:
+        if not background and policy is not None:
             bind_effective_async_policy(sub_context, policy)
 
         context_pack = None
@@ -639,7 +641,7 @@ class SubagentManager:
                     usage=ChildUsage(input_tokens=0, output_tokens=0, turns=0),
                     reason_code="delegation_depth_exceeded",
                 )
-        if delegation_spec is not None or fresh_context:
+        if not background and (delegation_spec is not None or fresh_context):
             sub_context.prepare_delegated_child(delegation_depth=child_depth)
 
             if fresh_context:
@@ -670,7 +672,7 @@ class SubagentManager:
                 elif "parent" in getattr(sub_context, "__dict__", {}):
                     sub_context.parent = None
 
-        if delegation_spec is not None:
+        if not background and delegation_spec is not None:
             available_items = tuple(
                 item
                 for sidecar in current_context.get_context_observations()
@@ -768,6 +770,23 @@ class SubagentManager:
                         ) or delegation_spec.token_budget,
                         delegation_spec.token_budget,
                     )
+
+            if background:
+                explicit_remaining = None
+                if delegation_spec is not None and delegation_spec.deadline is not None:
+                    explicit_remaining = delegation_spec.deadline.timestamp() - time.time()
+                background_timeout = kwargs.get("background_timeout")
+                budgets = [value for value in (background_timeout, explicit_remaining) if value is not None]
+                return await self._run_background_child(
+                    cloned_agent, current_context, sub_task_id, directive,
+                    root_session_id=kwargs.get("root_session_id"),
+                    timeout=min(budgets) if budgets else None,
+                    resume=kwargs.get("resume_from_checkpoint", False),
+                    run_epoch=kwargs.get("run_epoch"),
+                    child_steering=kwargs.get("child_steering"),
+                    on_task_created=kwargs.get("on_task_created"),
+                    on_stream_output=kwargs.get("on_stream_output"),
+                )
 
             # Step 5: Execute subagent with sub_context
             # Create a Task with the sub_context
@@ -1071,6 +1090,8 @@ class SubagentManager:
                 return f"[Error] Subagent '{name}' failed: {error_msg}"
 
         except asyncio.CancelledError:
+            if background:
+                raise
             if delegation_spec is not None:
                 cancellation_status = ChildStatus.CANCELLED
                 cancellation_reason = "parent_cancelled"
@@ -1128,6 +1149,8 @@ class SubagentManager:
                 )
             raise
         except Exception as e:
+            if background:
+                raise
             elapsed = time.time() - start_time
             logger.exception(
                 f"SubagentManager.spawn: Exception during subagent '{name}' "
@@ -1195,6 +1218,148 @@ class SubagentManager:
             if delegation_spec is not None:
                 return child_result
             return f"[Exception] Subagent '{name}' crashed: {str(e)}"
+
+    async def _run_background_child(
+        self, agent, parent, sub_task_id, directive, *, timeout, resume, run_epoch,
+        root_session_id, child_steering, on_task_created, on_stream_output,
+    ) -> str:
+        from aworld.core.agent.swarm import Swarm
+        from aworld.core.common import TaskStatusValue
+        from aworld.core.context.amni import ApplicationContext, get_context_manager
+        from aworld.core.context.amni.state.common import TaskInput
+        from aworld.core.context.session_resume import (
+            SessionResumeService, finalize_interrupted_run, read_session_memory,
+            resolve_checkpoint_scope,
+        )
+        from aworld.core.task import Task
+        from aworld.memory.main import MemoryFactory
+        from aworld.output import WorkSpace
+        from aworld.runner import Runners
+
+        if timeout is not None and timeout <= 0:
+            raise TimeoutError("Background subtask deadline elapsed")
+        root_id = root_session_id or (
+            getattr(parent, "session_id", None) or "standalone"
+        ).split("__sub__", 1)[0]
+        scope = resolve_checkpoint_scope(root_id, sub_task_id)
+
+        class ChildTaskInput(TaskInput):
+            @property
+            def checkpoint_scope(self):
+                # The session ID also isolates all MemoryStore queries.
+                return scope
+
+        workspace_path = getattr(parent, "workspace_path", None)
+        parent_workspace = getattr(parent, "workspace", None)
+        repository = getattr(parent_workspace, "repository", None)
+        storage_path = repository.super_path() if repository is not None else None
+        workspace = None
+        if isinstance(storage_path, (str, Path)):
+            root_path = Path(storage_path)
+            if root_path.parent.name == "subtasks":
+                root_path = root_path.parent.parent
+            child_path = root_path.joinpath(*scope.relative_path.parts[-2:])
+            workspace = WorkSpace.from_local_storages(scope.scope_id, storage_path=str(child_path))
+        elif workspace_path is not None:
+            child_path = Path(workspace_path) / scope.relative_path
+            workspace = WorkSpace.from_local_storages(scope.scope_id, storage_path=str(child_path))
+
+        agent_id = agent.id()
+        agent_name = agent.name()
+        task_input = ChildTaskInput(
+            session_id=scope.scope_id, task_id=sub_task_id, checkpoint_scope_id=scope.scope_id,
+            user_id=getattr(parent, "user_id", None) or "user", task_content=directive,
+            model=agent_id,
+        )
+        context = await ApplicationContext.from_input(
+            task_input, workspace=workspace, use_checkpoint=resume, load_history=False,
+            context_config=parent.get_config() if isinstance(parent, ApplicationContext) else None,
+        )
+        if context.resume_outcome.status == "invalid":
+            raise ValueError(context.resume_outcome.warning)
+        context._parent = None
+        context.workspace_path = workspace_path
+        if child_steering is not None:
+            context._aworld_cli_steering = child_steering
+        policy = get_effective_async_policy(parent)
+        if policy is not None:
+            bind_effective_async_policy(context, policy)
+
+        def transcript():
+            aliases = context.session_memory_agent_ids.get(agent_name, [agent_id])
+            history = read_session_memory(
+                MemoryFactory.instance(), session_id=scope.scope_id,
+                user_id=context.user_id, agent_ids=aliases,
+            )
+            return [item.to_openai_message() for item in history if item.role != "system"]
+
+        resume_service = SessionResumeService()
+        manifest = resume_service.prepare_history(
+            context, root_agent_name=agent_name, agent_ids={agent_name: agent_id},
+            session_metadata={}, has_prior_turn=resume, transcript=transcript,
+        )
+        task = Task(
+            id=sub_task_id, input=directive, user_id=context.user_id, session_id=scope.scope_id,
+            swarm=Swarm(agent), context=context, timeout=timeout, detached_lifetime=True,
+            trajectory_task_epoch=run_epoch,
+        )
+        context.set_task(task)
+        resume_service.restore_work_progress(context, manifest)
+        if on_task_created is not None:
+            on_task_created(task)
+
+        outputs = None
+        response = None
+        try:
+            async with asyncio.timeout(task.remaining_seconds()):
+                if on_stream_output is None:
+                    result = await Runners.run_task(task)
+                else:
+                    outputs = Runners.streamed_run_task(task, cancel_run_impl_task_on_cleanup=False)
+                    async for event in outputs.stream_events():
+                        chunk = (
+                            getattr(getattr(event, "data", None), "content", None)
+                            or getattr(event, "response", None)
+                        )
+                        if isinstance(chunk, str) and chunk:
+                            on_stream_output(chunk)
+                    # StreamingOutputs can consume a cancellation while cleaning up.
+                    if asyncio.current_task().cancelling():
+                        raise asyncio.CancelledError
+                    result = await asyncio.shield(outputs._run_impl_task)
+                response = result.get(task.id)
+        except (asyncio.CancelledError, TimeoutError):
+            status = task.task_status
+            await finalize_interrupted_run(task, outputs=outputs, reason="subtask_interrupted")
+            task.task_status = status
+            raise
+        else:
+            status = task.task_status
+            if status in {TaskStatusValue.INTERRUPTED, TaskStatusValue.CANCELLED}:
+                await finalize_interrupted_run(task, outputs=outputs, reason="subtask_interrupted")
+                task.task_status = status
+                return ""
+            if status == TaskStatusValue.TIMEOUT or getattr(response, "status", None) == TaskStatusValue.TIMEOUT:
+                raise TimeoutError(getattr(response, "msg", None) or "Background subtask timed out")
+            if not response or not response.success:
+                raise RuntimeError(getattr(response, "msg", None) or "Background subtask failed")
+            answer = str(response.answer or "")
+            if answer and not context.task_output:
+                context.task_output = answer
+            return answer
+        finally:
+            commit = asyncio.create_task(get_context_manager().save_context(context))
+            try:
+                checkpoint = await asyncio.shield(commit)
+            except asyncio.CancelledError:
+                # The producer has settled. Let the scoped commit finish even
+                # if cancellation arrives during the checkpoint write.
+                checkpoint = await commit
+                if checkpoint is not None:
+                    context._last_checkpoint_version = checkpoint.version
+                raise
+            if checkpoint is not None:
+                context._last_checkpoint_version = checkpoint.version
 
     def _filter_tools(
         self,

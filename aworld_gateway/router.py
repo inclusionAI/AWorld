@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from datetime import datetime
 from functools import partial
 from inspect import Parameter, isawaitable, signature
@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import Any, Protocol
 
 from aworld.core.common import TaskStatusValue
+from aworld.core.async_subtask import SubTaskRegistry
 from aworld.core.context.session_resume import finalize_interrupted_run
 from aworld.runner import Runners
 
@@ -74,6 +75,16 @@ class LocalCliAgentBackend:
         self._session_runtime_by_id: dict[str, SessionSteeringRuntime] = {}
         self._active_run_by_session: dict[str, asyncio.Task[Any]] = {}
         self._session_state_lock = asyncio.Lock()
+        self._session_wakeup_callbacks: dict[str, Callable[[str], Any]] = {}
+
+    def register_session_wakeup_callback(
+        self, session_id: str, callback: Callable[[str], Any] | None,
+    ) -> None:
+        """Receive the committed synthesis answer for an idle session."""
+        if callback is None:
+            self._session_wakeup_callbacks.pop(session_id, None)
+        else:
+            self._session_wakeup_callbacks[session_id] = callback
 
     async def run(
         self,
@@ -101,7 +112,10 @@ class LocalCliAgentBackend:
             if active_task is None:
                 self._active_run_by_session[session_id] = current_task
         executor = None
+        stack = AsyncExitStack()
+        registry = SubTaskRegistry.for_workspace(runtime.workspace_path)
         try:
+            await stack.enter_async_context(registry.parent_turn(session_id))
             agent = self._registry_cls.get_agent(agent_id)
             if agent is None:
                 raise ValueError(f"Agent not found: {agent_id}")
@@ -122,6 +136,27 @@ class LocalCliAgentBackend:
             executor._channel_enable_async = channel_enable_async
             executor._session_async_modes = self._session_async_modes
             executor._async_session_store = self._async_session_store
+            executor._parent_turn_managed = True
+            resolve_policy = getattr(executor, "resolve_session_async_policy", None)
+            run_wakeup = getattr(executor, "run_subtask_wakeup", None)
+            if callable(resolve_policy) and callable(run_wakeup):
+                policy = await resolve_policy(session_id)
+
+                async def wakeup(root_id, envelopes):
+                    async def emit(answer):
+                        callback = self._session_wakeup_callbacks.get(root_id)
+                        if callback is not None:
+                            result = callback(answer)
+                            if isawaitable(result):
+                                await result
+
+                    with temporary_tool_filter(swarm, allowed_tools):
+                        await run_wakeup(root_id, envelopes, on_answer=emit)
+
+                registry.register_wakeup_handler(
+                    session_id, wakeup,
+                    enabled=policy.enabled and policy.enable_wakeup_merge and not policy.one_shot_host,
+                )
             runtime._steering.begin_task(session_id, f"gateway-{session_id}")
             with temporary_tool_filter(swarm, allowed_tools):
                 return await self._run_with_session_steering(
@@ -131,12 +166,15 @@ class LocalCliAgentBackend:
                     on_output=on_output,
                 )
         finally:
-            runtime._steering.end_task(session_id)
-            await self._release_active_session(session_id, current_task)
-            if executor is not None and hasattr(executor, "cleanup_resources"):
-                cleanup_result = executor.cleanup_resources()
-                if isawaitable(cleanup_result):
-                    await cleanup_result
+            try:
+                runtime._steering.end_task(session_id)
+                await self._release_active_session(session_id, current_task)
+                if executor is not None and hasattr(executor, "cleanup_resources"):
+                    cleanup_result = executor.cleanup_resources()
+                    if isawaitable(cleanup_result):
+                        await cleanup_result
+            finally:
+                await stack.aclose()
 
     @staticmethod
     async def _get_swarm(agent: Any):

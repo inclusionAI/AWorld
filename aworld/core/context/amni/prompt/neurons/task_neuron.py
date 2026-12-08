@@ -1,6 +1,8 @@
 import time
 from typing import List
 
+from aworld.core.async_subtask import SubTaskRegistry
+
 from ... import ApplicationContext, logger
 from ..formatter.task_formatter import TaskFormatter
 from . import Neuron
@@ -41,6 +43,15 @@ class TaskHistoryNeuron(Neuron):
         todo_info = await context.get_todo_info()
         if todo_info:
             items.append(" <todo_info description=\"Todo information Help You Tracking the Global Task\">\n" + todo_info + "\n</todo_info>\n")
+
+        session_id = getattr(context, "session_id", None)
+        if session_id and "__sub__" not in session_id:
+            registry = SubTaskRegistry.for_workspace(getattr(context, "workspace_path", None))
+            projection = registry.render_prompt_projection(
+                session_id, session_generation=getattr(context, "session_generation", None),
+            )
+            if projection:
+                items.append(projection)
 
         # Log execution time if debug mode is enabled
         if context.get_config() and context.get_config().debug_mode:
