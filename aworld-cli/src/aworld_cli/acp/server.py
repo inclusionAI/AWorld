@@ -15,11 +15,12 @@ from aworld.logs.util import logger
 from aworld.models.model_response import ModelResponse
 from aworld.output.base import MessageOutput
 from aworld.runner import Runners
+from aworld.utils.runtime_state import runtime_state_path
 
 from .bootstrap import bootstrap_acp_plugins
 from ..commands.async_cmd import is_async_session_command
 from ..core.command_bridge import CommandBridge
-from ..core.session_store import CliSessionStore
+from ..core.session_store import CliSessionStore, default_session_store_root
 from ..core.tool_filter import temporary_tool_filter
 from ..executors.local import resolve_local_async_policy
 from .cron_bridge import AcpCronBridge
@@ -229,6 +230,16 @@ class AcpExecutorOutputBridge:
                             paused = True
                             break
 
+                    persist_turn = getattr(executor, "_persist_session_turn", None)
+                    if not paused and callable(persist_turn) and getattr(outputs, "is_complete", True):
+                        response_getter = getattr(outputs, "response", None)
+                        response = response_getter() if callable(response_getter) else None
+                        answer = getattr(response, "answer", None)
+                        answer = getattr(answer, "content", answer)
+                        await persist_turn(
+                            task, prompt=current_prompt, answer=str(answer or "".join(chunks)).strip(),
+                        )
+
                     follow_up_prompt, drained_items, _interrupt_requested = self._steering.consume_terminal_fallback(
                         record.aworld_session_id
                     )
@@ -351,9 +362,12 @@ class AcpExecutorOutputBridge:
             swarm,
             record.requested_mcp_servers,
         )
+        context_config = getattr(agent, "context_config", None)
+        if callable(getattr(context_config, "model_copy", None)):
+            context_config = context_config.model_copy(deep=True)
         executor = self._executor_cls(
             swarm=swarm,
-            context_config=getattr(agent, "context_config", None),
+            context_config=context_config,
             console=Console(file=sys.stderr, force_terminal=False, color_system=None),
             session_id=record.aworld_session_id,
             hooks=getattr(agent, "hooks", None),
@@ -370,6 +384,8 @@ class AcpExecutorOutputBridge:
         executor._agent_enable_async = getattr(agent, "enable_async", None)
         executor._session_async_modes = self._session_async_modes
         executor._async_session_store = self._async_session_store
+        executor._resume_session_store = CliSessionStore(root=record.cwd)
+        executor._session_mode = "acp"
         return executor, restore_sandbox_state
 
     def _build_plugin_runtime(self, record: AcpSessionRecord) -> Any | None:
@@ -517,7 +533,9 @@ class AcpStdioServer:
         command_bridge: Any | None = None,
         cli_mode: str | None = None,
     ) -> None:
-        self._session_store = AcpSessionStore()
+        self._session_store = AcpSessionStore(runtime_state_path(
+            "sessions", "acp", default=default_session_store_root() / ".aworld" / "sessions" / "acp",
+        ))
         self._turns = TurnController()
         self._state_by_session: dict[str, dict[str, Any]] = {}
         self._write_lock = asyncio.Lock()
@@ -622,6 +640,9 @@ class AcpStdioServer:
                     )
                 ),
             )
+        if session_id not in self._state_by_session:
+            self._state_by_session[session_id] = {}
+            self._cron_bridge.register_session(session_id)
 
         try:
             prompt_text = self._normalize_prompt_text(params.get("prompt"))

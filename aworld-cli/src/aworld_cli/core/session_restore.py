@@ -64,8 +64,10 @@ def restore_session_to_executor(
 
     executor_instance.session_id = record.session_id
     executor_instance._aworld_cli_resumed = True
+    executor_instance._aworld_cli_restore_session_id = record.session_id
+    executor_instance._resume_session_store = session_store
     try:
-        transcript = CliSessionTranscript(root=session_store.root)
+        transcript = CliSessionTranscript(root=session_store.root, use_runtime_state=True)
         replay = transcript.build_replay(record.session_id)
         executor_instance._aworld_cli_restored_transcript = replay
         executor_instance._aworld_cli_restored_messages = transcript.render_for_openai_messages(record.session_id)

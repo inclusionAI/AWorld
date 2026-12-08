@@ -12,6 +12,12 @@ from aworld.config import AgentConfig, AgentMemoryConfig
 from aworld.core.common import TaskStatus
 # lazy import
 from aworld.core.context.base import Context
+from aworld.core.context.session_resume import (
+    CheckpointSerializationError,
+    ResumeManifest,
+    ResumeOutcome,
+    resolve_checkpoint_scope,
+)
 from aworld.dataset.types import TrajectoryItem
 from aworld.logs.util import logger
 from aworld.memory.models import MemoryMessage, UserProfile, Fact
@@ -30,7 +36,6 @@ from .state.common import WorkingState, TaskInput
 from .state.task_state import SubTask
 from .utils.text_cleaner import truncate_content
 from .worksapces import ApplicationWorkspace
-from .worksapces import ApplicationWorkspace, workspace_repo
 
 DEFAULT_VALUE = None
 
@@ -208,11 +213,10 @@ class AmniContext(Context):
         path for those intra-task boundaries.
         """
         manager = get_context_manager()
+        options = {} if cache_boundary else {"cache_boundary": False}
         if checkpoint_only:
-            return await manager.save_context_checkpoint(
-                self, cache_boundary=cache_boundary
-            )
-        return await manager.save_context(self, cache_boundary=cache_boundary)
+            return await manager.save_context_checkpoint(self, **options)
+        return await manager.save_context(self, **options)
 
     @trace.func_span(span_name="ApplicationContext#consolidation")
     async def consolidation(self):
@@ -504,6 +508,9 @@ class ApplicationContext(AmniContext):
         self._config = context_config
         self._working_dir = working_dir
         self._initialized = False
+        self.resume_outcome = None
+        self.resume_manifest = ResumeManifest()
+        self.session_memory_agent_ids: dict[str, list[str]] = {}
 
         # Initialize services (lazy initialization)
         self._knowledge_service = None
@@ -777,62 +784,40 @@ class ApplicationContext(AmniContext):
         return context
 
     @classmethod
-    async def from_input(cls, task_input: TaskInput, workspace: WorkSpace = None, use_checkpoint: bool = False, context_config: AmniContextConfig = None,  **kwargs) -> "ApplicationContext":
-        if not context_config:
-            context_config = AmniConfigFactory.create()
-
-        if not workspace:
-            # build workspace for offload tool results
-            workspace = await workspace_repo.get_session_workspace(session_id=task_input.session_id)
-        try:
-            if use_checkpoint:
-                # restore context from checkpoint
-                checkpoint = await get_context_manager().aget_checkpoint(task_input.session_id)
-                if checkpoint:
-                    logger.info(
-                        f"[CONTEXT RESTORE]Restore context from checkpoint: {task_input.session_id} {await get_context_manager().aget_checkpoint(task_input.session_id)}")
-                    # Reference context from previous unfinished task to get historical context
-                    context: "ApplicationContext" = await get_context_manager().build_context_from_checkpoint(task_input.session_id)
-                    # Store previous round's input as a separate field
-                    context.put("origin_task_input", context.task_input)
-                    context.put("origin_task_output", context.task_output)
-                    # Update with current round's input
-                    context.task_state.set_task_input(task_input)
-                    context.task_state.set_task_output(TaskOutput())
-                    history_messages = await get_context_manager().get_task_histories(task_input)
-                    context.task_state.working_state.history_messages = history_messages
-                    logger.info(f"[CONTEXT RESTORE]history_messages: len = {len(history_messages) if history_messages else 0}")
-
-                    user_profiles = await get_context_manager().get_user_profiles(task_input)
-                    context.task_state.working_state.user_profiles = user_profiles
-                    logger.info(f"[CONTEXT RESTORE]user_profiles: len = {len(context.task_state.working_state.user_profiles) if context.task_state.working_state.user_profiles else 0}")
-
-                    context._workspace = workspace
-
-                    # Clear checkpoint to avoid duplicate context restoration when creating sub-task
-                    get_context_manager().delete_checkpoint(task_input.session_id)
-                    await context.init_working_dir()
-                    return context
-                else:
-                    logger.info(f"[CONTEXT BUILD]Build new context {task_input.session_id}:{task_input.task_id}")
-                    task_state = await cls._build_new_task_state(task_input)
-                    context = ApplicationContext(task_state, workspace, context_config=context_config)
-                    await context.init_working_dir()
-                    return context
-            else:
-                task_state = await cls._build_new_task_state(task_input)
-                context = ApplicationContext(task_state, workspace = workspace, context_config = context_config)
-                # Store current round's input as a separate field
-                context.put("origin_task_input", context.task_input)
-                context.put("origin_task_output", context.task_output)
-                await context.init_working_dir()
+    async def from_input(
+        cls, task_input: TaskInput, workspace: WorkSpace = None,
+        use_checkpoint: bool = False, context_config: AmniContextConfig = None,
+        *, load_history: bool = True, **kwargs,
+    ) -> "ApplicationContext":
+        context_config = context_config or AmniConfigFactory.create()
+        manager = get_context_manager()
+        scope = task_input.checkpoint_scope
+        if workspace is None:
+            workspace = await manager.get_session_workspace(scope.scope_id, scope=scope)
+        outcome = ResumeOutcome("missing", scope.scope_id)
+        if use_checkpoint:
+            context, outcome = await manager.restore_context_checkpoint(
+                scope.scope_id, context_config=context_config, workspace=workspace,
+                task_input=task_input, scope=scope,
+            )
+            if context is not None:
+                if load_history:
+                    state = context.task_state.working_state
+                    state.history_messages = await manager.get_task_histories(task_input)
+                    state.user_profiles = await manager.get_user_profiles(task_input)
                 return context
-        except Exception as e:
-            # Handle specific exceptions or re-raise with context
-            raise RuntimeError(f"Failed to create ApplicationContext: {e}, trace is {traceback.format_exc()}")
+        task_state = await cls._build_new_task_state(task_input, load_history=load_history)
+        context = cls(task_state, workspace=workspace, context_config=context_config)
+        context.resume_outcome = outcome
+        context.put("origin_task_input", context.task_input)
+        context.put("origin_task_output", context.task_output)
+        await context.init_working_dir()
+        return context
 
     @staticmethod
-    async def _build_new_task_state(task_input: TaskInput) -> ApplicationTaskContextState:
+    async def _build_new_task_state(
+        task_input: TaskInput, *, load_history: bool = True
+    ) -> ApplicationTaskContextState:
         """
         Build a completely new task state for a fresh context.
         
@@ -850,10 +835,10 @@ class ApplicationContext(AmniContext):
         if not task_input:
             raise ValueError("task_input cannot be None")
 
-        history_messages = await get_context_manager().get_task_histories(task_input)
+        history_messages = await get_context_manager().get_task_histories(task_input) if load_history else []
         logger.info(f"[CONTEXT BUILD]history_messages: len = {len(history_messages) if history_messages else 0}")
 
-        user_profiles = await get_context_manager().get_user_profiles(task_input)
+        user_profiles = await get_context_manager().get_user_profiles(task_input) if load_history else []
         logger.info(f"[CONTEXT BUILD]user_profiles: len = {len(user_profiles) if user_profiles else 0}")
 
         # previous_round_results=await get_context_manager().get_user_similar_task(task_input)
@@ -911,6 +896,10 @@ class ApplicationContext(AmniContext):
                                      workspace: WorkSpace = None,
                                      agents = None,
                                      task_type: str = 'normal') -> "ApplicationContext":
+        if task_type == "background":
+            sub_task_input.checkpoint_scope_id = resolve_checkpoint_scope(
+                self.session_id, sub_task_input.task_id
+            ).scope_id
         task_state = await self.build_sub_task_state(sub_task_input, sub_task_history)
         if not workspace:
             workspace = self.workspace
@@ -1245,7 +1234,10 @@ class ApplicationContext(AmniContext):
             ApplicationWorkspace: Initialized workspace instance
         """
         if self._workspace is None:
-            self._workspace = await workspace_repo.get_session_workspace(session_id=self.session_id)
+            if not self.session_id:
+                raise RuntimeError("Cannot initialize workspace: session_id is required")
+            scope = self.task_input_object.checkpoint_scope
+            self._workspace = await get_context_manager().get_session_workspace(scope.scope_id, scope=scope)
         return self._workspace
 
     async def _ensure_workspace(self) -> "ApplicationWorkspace":
@@ -1261,11 +1253,7 @@ class ApplicationContext(AmniContext):
         Raises:
             RuntimeError: If workspace cannot be initialized (e.g., session_id is None)
         """
-        if self._workspace is None:
-            if not self.session_id:
-                raise RuntimeError("Cannot initialize workspace: session_id is required")
-            self._workspace = await workspace_repo.get_session_workspace(session_id=self.session_id)
-        return self._workspace
+        return await self.init_workspace()
 
     @property
     def model_config(self):
@@ -1790,6 +1778,9 @@ class ApplicationContext(AmniContext):
         new_context._config = self._config
         new_context._working_dir = self._working_dir
         new_context._initialized = self._initialized
+        new_context.resume_outcome = self.resume_outcome
+        new_context.resume_manifest = self.resume_manifest
+        new_context.session_memory_agent_ids = copy.deepcopy(self.session_memory_agent_ids)
 
         # Lazy services must be rebound to the cloned context on first access.
         new_context._knowledge_service = None
@@ -1804,7 +1795,7 @@ class ApplicationContext(AmniContext):
 
         return new_context
 
-    def to_dict(self) -> dict:
+    def to_dict(self, *, strict: bool = False) -> dict:
         result = {
             "context_lifecycle": {
                 "session_id": self.context_lifecycle_state.session_id,
@@ -1823,8 +1814,10 @@ class ApplicationContext(AmniContext):
         # Serialize task_state using safe serialization function
         if self.task_state:
             try:
-                result["task_state"] = self.task_state.model_dump()
+                result["task_state"] = self.task_state.model_dump(warnings="error" if strict else True)
             except Exception as e:
+                if strict:
+                    raise CheckpointSerializationError("Failed to serialize checkpoint task state") from e
                 logger.error(f"Failed to serialize task_state: {e}")
                 result["task_state"] = {"error": str(e), "type": str(type(self.task_state))}
         else:
@@ -1839,6 +1832,8 @@ class ApplicationContext(AmniContext):
                     "workspace_type": getattr(self._workspace, 'workspace_type', None)
                 }
             except Exception as e:
+                if strict:
+                    raise CheckpointSerializationError("Failed to serialize checkpoint workspace") from e
                 logger.warning(f"Failed to serialize workspace: {e}")
                 result["workspace_info"] = {"error": str(e)}
         else:
@@ -1847,7 +1842,10 @@ class ApplicationContext(AmniContext):
         return result
 
     @classmethod
-    def from_dict(cls, data: dict) -> 'ApplicationContext':
+    def from_dict(
+        cls, data: dict, *, context_config: AmniContextConfig = None,
+        workspace: WorkSpace = None, strict: bool = False,
+    ) -> 'ApplicationContext':
         progressive_restore_attempted = False
         cache_lifecycle_restore_attempted = False
         try:
@@ -1868,7 +1866,6 @@ class ApplicationContext(AmniContext):
                     raise e
 
             # Handle workspace - only basic info can be saved here, actual workspace needs to be recreated
-            workspace = None
             if "workspace_info" in data and data["workspace_info"]:
                 workspace_info = data["workspace_info"]
                 if isinstance(workspace_info, dict) and "error" not in workspace_info:
@@ -1876,7 +1873,11 @@ class ApplicationContext(AmniContext):
                     logger.info(f"Workspace info preserved: {workspace_info}")
                     # workspace = WorkSpace.from_local_storages(...) # Need to implement based on specific situation
 
-            context = cls(task_state=task_state, workspace=workspace)
+            if strict and (
+                task_state is None or task_state.task_input is None or task_state.working_state is None
+            ):
+                raise ValueError("Checkpoint is missing task input or working state")
+            context = cls(task_state=task_state, workspace=workspace, context_config=context_config)
             lifecycle = data.get("context_lifecycle")
             if (
                 "context_lifecycle" in data
@@ -1905,7 +1906,7 @@ class ApplicationContext(AmniContext):
 
         except Exception as e:
             logger.error(f"Failed to deserialize ApplicationContext: {e}")
-            if progressive_restore_attempted or cache_lifecycle_restore_attempted:
+            if strict or progressive_restore_attempted or cache_lifecycle_restore_attempted:
                 # Versioned sticky Skill/Tool state is correctness-critical.
                 # Cache epochs and pending invalidations are equally critical:
                 # a malformed snapshot must not silently resume as epoch zero.

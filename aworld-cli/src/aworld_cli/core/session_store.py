@@ -6,7 +6,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
+
+from aworld.core.context.session_resume import atomic_write_json
 
 
 SESSION_INDEX_RELATIVE_PATH = Path(".aworld") / "sessions" / "index.json"
@@ -113,21 +115,10 @@ class CliSessionStore:
     def __init__(self, root: str | os.PathLike[str] | None = None) -> None:
         self.root = Path(root).expanduser().resolve() if root is not None else default_session_store_root()
         self.index_path = self.root / SESSION_INDEX_RELATIVE_PATH
-        self._records: dict[str, CliSessionRecord] = {}
-        self._load()
+        if not self.index_path.exists():
+            self._import_legacy_if_available()
 
-    def _load(self) -> None:
-        records = self._read_index_records()
-        if records:
-            self._records = records
-            return
-        if self.index_path.exists():
-            self._records = {}
-            return
-
-        self._import_legacy_if_available()
-
-    def _read_index_records(self) -> dict[str, CliSessionRecord]:
+    def _read_index_records(self, *, strict: bool = False) -> dict[str, CliSessionRecord]:
         if not self.index_path.exists():
             return {}
         records: dict[str, CliSessionRecord] = {}
@@ -138,6 +129,8 @@ class CliSessionStore:
                 if not record.deleted_at:
                     records[record.session_id] = record
         except Exception:
+            if strict:
+                raise
             return {}
         return records
 
@@ -150,65 +143,79 @@ class CliSessionStore:
         except Exception:
             return
 
+        imported = {}
         for session_id, raw in payload.items():
             if not isinstance(raw, dict):
                 continue
             created_at = str(raw.get("created_at") or utc_now_iso())
-            updated_at = str(raw.get("last_used_at") or raw.get("updated_at") or created_at)
             record = CliSessionRecord(
                 session_id=str(raw.get("session_id") or session_id),
                 created_at=created_at,
-                updated_at=updated_at,
+                updated_at=str(raw.get("last_used_at") or raw.get("updated_at") or created_at),
                 cwd=str(self.root),
                 agent_name=str(raw.get("agent_name") or "Aworld"),
                 mode=str(raw.get("mode") or "interactive"),
                 metadata={"imported_from": str(LEGACY_SESSION_HISTORY_RELATIVE_PATH)},
             )
-            self._records[record.session_id] = record
-        if self._records:
-            self._save()
+            imported[record.session_id] = record
+        if imported:
+            with _locked_index_file(self.index_path):
+                if not self.index_path.exists():
+                    self._write_records(imported)
 
-    def _save(self, dirty_session_ids: set[str] | None = None, *, async_mode: str | None = None) -> None:
-        dirty_session_ids = set(dirty_session_ids or self._records.keys())
-        with _locked_index_file(self.index_path):
-            merged_records = self._read_index_records()
-            for session_id in dirty_session_ids:
-                record = self._records.get(session_id)
-                if record is None:
-                    continue
-                if record.deleted_at:
-                    merged_records.pop(session_id, None)
-                else:
-                    latest = merged_records.get(session_id)
-                    if async_mode is not None:
-                        record = latest or record
-                        record.metadata["async_mode"] = async_mode
-                        record.updated_at = utc_now_iso()
-                    elif latest is not None and "async_mode" in latest.metadata:
-                        record.metadata["async_mode"] = latest.metadata["async_mode"]
-                    merged_records[session_id] = record
-            payload = {
+    def _write_records(self, records: dict[str, CliSessionRecord]) -> None:
+        atomic_write_json(
+            self.index_path,
+            {
                 "version": 1,
                 "updated_at": utc_now_iso(),
                 "sessions": [
                     record.to_dict()
-                    for record in sorted(merged_records.values(), key=lambda item: item.updated_at)
+                    for record in sorted(records.values(), key=lambda item: item.updated_at)
                 ],
-            }
-            temp_path = self.index_path.with_name(
-                f"{self.index_path.name}.{os.getpid()}.{id(self)}.tmp"
-            )
-            temp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(temp_path, self.index_path)
-            self._records = merged_records
+            },
+        )
+
+    def _update_session(
+        self,
+        session_id: str,
+        update: Callable[[CliSessionRecord | None], CliSessionRecord | None],
+    ) -> CliSessionRecord | None:
+        with _locked_index_file(self.index_path):
+            records = self._read_index_records(strict=True)
+            record = update(records.get(session_id))
+            if record is not None:
+                if record.deleted_at:
+                    records.pop(session_id, None)
+                else:
+                    records[session_id] = record
+                self._write_records(records)
+            return record
 
     def upsert_session(self, record: CliSessionRecord) -> CliSessionRecord:
-        self._records[record.session_id] = record
-        self._save({record.session_id})
-        return record
+        def merge(latest: CliSessionRecord | None) -> CliSessionRecord:
+            if latest is None or record.deleted_at:
+                return record
+            stale = record.updated_at < latest.updated_at
+            fields = latest.to_dict() if stale else record.to_dict()
+            fields["created_at"] = latest.created_at
+            fields["updated_at"] = max(record.updated_at, latest.updated_at)
+            fields["metadata"] = (
+                {**record.metadata, **latest.metadata}
+                if stale else {**latest.metadata, **record.metadata}
+            )
+            if "async_mode" in latest.metadata:
+                fields["metadata"]["async_mode"] = latest.metadata["async_mode"]
+            if record.turn_count < latest.turn_count:
+                fields["turn_count"] = latest.turn_count
+                fields["last_prompt"] = latest.last_prompt
+                fields["last_task_id"] = latest.last_task_id
+            return CliSessionRecord.from_dict(fields)
+
+        return self._update_session(record.session_id, merge)
 
     def get_async_mode(self, session_id: str) -> str | None:
-        record = self._read_index_records().get(session_id)
+        record = self.get(session_id)
         return record.metadata.get("async_mode") if record is not None else None
 
     def set_async_mode(
@@ -218,13 +225,47 @@ class CliSessionStore:
 
         if mode not in ASYNC_MODES:
             raise ValueError(f"Invalid session async mode: {mode!r}")
-        if session_id not in self._records:
-            now = utc_now_iso()
-            self._records[session_id] = CliSessionRecord(
-                session_id=session_id, created_at=now, updated_at=now,
-                cwd=normalize_cwd(cwd), agent_name=agent_name or "Aworld", mode="interactive",
-            )
-        self._save({session_id}, async_mode=mode)
+
+        def update(record: CliSessionRecord | None) -> CliSessionRecord:
+            if record is None:
+                record = self._new_session(session_id, cwd, agent_name, "interactive")
+            record.metadata["async_mode"] = mode
+            record.updated_at = utc_now_iso()
+            return record
+
+        self._update_session(session_id, update)
+
+    @staticmethod
+    def _new_session(
+        session_id: str, cwd: str | None, agent_name: str | None, mode: str
+    ) -> CliSessionRecord:
+        now = utc_now_iso()
+        return CliSessionRecord(
+            session_id=session_id,
+            created_at=now,
+            updated_at=now,
+            cwd=normalize_cwd(cwd),
+            agent_name=agent_name or "Aworld",
+            mode=mode or "interactive",
+        )
+
+    @staticmethod
+    def _update_details(
+        record: CliSessionRecord,
+        cwd: str | None,
+        agent_name: str,
+        mode: str,
+        source_type: str | None,
+        source_location: str | None,
+    ) -> None:
+        record.updated_at = utc_now_iso()
+        record.cwd = normalize_cwd(cwd or record.cwd)
+        record.agent_name = agent_name or record.agent_name
+        record.mode = mode or record.mode
+        if source_type is not None:
+            record.source_type = source_type
+        if source_location is not None:
+            record.source_location = source_location
 
     def ensure_session(
         self,
@@ -236,32 +277,13 @@ class CliSessionStore:
         source_type: str | None = None,
         source_location: str | None = None,
     ) -> CliSessionRecord:
-        existing = self._records.get(session_id)
-        now = utc_now_iso()
-        if existing is not None:
-            existing.cwd = normalize_cwd(cwd or existing.cwd)
-            existing.agent_name = agent_name or existing.agent_name
-            existing.mode = mode or existing.mode
-            existing.source_type = source_type if source_type is not None else existing.source_type
-            existing.source_location = (
-                source_location if source_location is not None else existing.source_location
-            )
-            existing.updated_at = now
-            self._save({existing.session_id})
-            return existing
+        def update(record: CliSessionRecord | None) -> CliSessionRecord:
+            if record is None:
+                record = self._new_session(session_id, cwd, agent_name, mode)
+            self._update_details(record, cwd, agent_name, mode, source_type, source_location)
+            return record
 
-        return self.upsert_session(
-            CliSessionRecord(
-                session_id=session_id,
-                created_at=now,
-                updated_at=now,
-                cwd=normalize_cwd(cwd),
-                agent_name=agent_name or "Aworld",
-                mode=mode or "interactive",
-                source_type=source_type,
-                source_location=source_location,
-            )
-        )
+        return self._update_session(session_id, update)
 
     def record_turn(
         self,
@@ -275,42 +297,41 @@ class CliSessionStore:
         source_type: str | None,
         source_location: str | None,
     ) -> CliSessionRecord:
-        now = utc_now_iso()
-        record = self._records.get(session_id)
-        if record is None:
-            record = CliSessionRecord(
-                session_id=session_id,
-                created_at=now,
-                updated_at=now,
-                cwd=normalize_cwd(cwd),
-                agent_name=agent_name or "Aworld",
-                mode=mode or "interactive",
-                source_type=source_type,
-                source_location=source_location,
-            )
-        record.updated_at = now
-        record.cwd = normalize_cwd(cwd)
-        record.agent_name = agent_name or record.agent_name
-        record.mode = mode or record.mode
-        record.source_type = source_type if source_type is not None else record.source_type
-        record.source_location = source_location if source_location is not None else record.source_location
-        record.last_prompt = self._prompt_preview(prompt)
-        record.last_task_id = task_id
-        record.turn_count += 1
-        self._records[record.session_id] = record
-        self._save({record.session_id})
-        return record
+        def update(record: CliSessionRecord | None) -> CliSessionRecord:
+            if record is None:
+                record = self._new_session(session_id, cwd, agent_name, mode)
+            self._update_details(record, cwd, agent_name, mode, source_type, source_location)
+            record.last_prompt = self._prompt_preview(prompt)
+            record.last_task_id = task_id
+            record.turn_count += 1
+            return record
+
+        return self._update_session(session_id, update)
+
+    def patch_session_metadata(self, session_id: str, **patch: Any) -> CliSessionRecord | None:
+        def update(record: CliSessionRecord | None) -> CliSessionRecord | None:
+            if record is None:
+                return None
+            version = patch.get("checkpoint_version")
+            current = record.metadata.get("checkpoint_version")
+            if isinstance(version, int) and isinstance(current, int) and version < current:
+                return None
+            record.metadata.update(patch)
+            record.updated_at = utc_now_iso()
+            return record
+
+        return self._update_session(session_id, update)
 
     def touch(self, session_id: str) -> CliSessionRecord | None:
-        record = self._records.get(session_id)
-        if record is None:
-            return None
-        record.updated_at = utc_now_iso()
-        self._save({record.session_id})
-        return record
+        def update(record: CliSessionRecord | None) -> CliSessionRecord | None:
+            if record is not None:
+                record.updated_at = utc_now_iso()
+            return record
+
+        return self._update_session(session_id, update)
 
     def get(self, session_id: str) -> CliSessionRecord | None:
-        return self._records.get(session_id)
+        return self._read_index_records().get(session_id)
 
     def list(
         self,
@@ -322,7 +343,7 @@ class CliSessionStore:
     ) -> list[CliSessionRecord]:
         normalized = normalize_cwd(cwd) if cwd else None
         records = []
-        for record in self._records.values():
+        for record in self._read_index_records().values():
             if record.deleted_at:
                 continue
             if record.archived and not include_archived:
@@ -351,6 +372,13 @@ class CliSessionStore:
     def context_warning(self, record: CliSessionRecord) -> str | None:
         artifact = (record.metadata or {}).get("context_artifact")
         artifacts = [artifact] if artifact else []
+        locator = record.metadata.get("memory_locator")
+        if isinstance(locator, dict) and isinstance(locator.get("path"), str):
+            path = Path(locator["path"])
+            if locator.get("backend") == "FileSystemMemoryStore":
+                path = path / "sessions" / f"{self._safe_session_filename(record.session_id)}.jsonl"
+            if path.is_file():
+                return None
         if not artifacts and record.turn_count > 0:
             artifacts = self._default_context_artifacts(record.session_id)
         if not artifacts:

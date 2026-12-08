@@ -32,6 +32,7 @@ from aworld.core.context.compiler.parity import _issue_context_entrypoint_claim
 from aworld.core.context.execution_state import (
     ARTIFACT_MEDIA_RECOVERY_EXHAUSTED_REASON,
 )
+from aworld.core.context.session_resume import SessionResumeService, resolve_checkpoint_scope
 from aworld.core.task import Task, TaskResponse
 from aworld.core.async_policy import (
     bind_effective_async_policy,
@@ -41,12 +42,12 @@ from aworld.core.async_policy import (
 )
 from aworld.core.tool.builtin.spawn_subagent_tool import drain_background_subagents
 from aworld.logs.util import logger, summarize_llm_payload_for_log, summarize_tool_calls_for_log
-from aworld.memory.main import _default_file_memory_store
 from aworld.runner import Runners
 from aworld.utils.runtime_state import runtime_state_path
 from aworld_cli.core.plugin_manager import PluginManager
 from aworld_cli.core.runtime_completion import configure_runtime_completion
 from aworld_cli.core.session_store import CliSessionStore
+from aworld_cli.core.session_transcript import CliSessionTranscript
 from aworld_cli.core.skill_activation_resolver import (
     ResolvedSkillSet,
     SkillActivationResolver,
@@ -190,15 +191,15 @@ class LocalAgentExecutor(BaseAgentExecutor):
     TASK_PROGRESS_HOOK_MIN_INTERVAL_SECONDS = 2.0
 
     def _context_entry_point(self) -> str:
-        resumed = getattr(self, "_aworld_cli_resumed", False) or getattr(
-            self, "_context_checkpoint_restored_for_task", False
-        )
-        return "resume" if resumed else "cli"
+        return "cli"
 
     def _attest_context_entry_point(self, context: ApplicationContext) -> None:
+        outcome = getattr(context, "resume_outcome", None)
+        entry_point = "resume" if outcome and outcome.status == "restored" else self._context_entry_point()
         context._aworld_context_entrypoint_claim = _issue_context_entrypoint_claim(
-            self._context_entry_point()
+            entry_point
         )
+        context.set_state("context_entry_point", entry_point)
     
     def __init__(
         self, 
@@ -282,26 +283,53 @@ class LocalAgentExecutor(BaseAgentExecutor):
             agent_enable_async=self._agent_enable_async,
         )
 
-    def _record_cli_session_transcript_turn(
-        self,
-        *,
-        task_content: str,
-        answer: str,
-        task_id: str | None,
-    ) -> None:
-        try:
-            from aworld_cli.core.session_transcript import CliSessionTranscript
+    def _session_store(self) -> CliSessionStore:
+        return (
+            getattr(self, "_resume_session_store", None)
+            or getattr(self, "_async_session_store", None)
+            or CliSessionStore()
+        )
 
+    def _record_session_turn(self, task, prompt: str, store: CliSessionStore) -> None:
+        store.record_turn(
+            session_id=task.session_id,
+            cwd=getattr(self, "_working_directory", None) or os.getcwd(),
+            agent_name=getattr(getattr(self.swarm, "conf", None), "name", None) or "Aworld",
+            mode=getattr(self, "_session_mode", "interactive"),
+            prompt=prompt,
+            task_id=task.id,
+            source_type=getattr(self, "_session_source_type", None),
+            source_location=getattr(self, "_session_source_location", None),
+        )
+
+    async def _persist_session_turn(
+        self, task, *, prompt: str, answer: str, record_turn: bool = True,
+        record_transcript: bool = True,
+    ) -> None:
+        context = getattr(task, "context", None)
+        if not isinstance(context, ApplicationContext):
+            return
+        from aworld.core.context.amni import get_context_manager
+
+        store = self._session_store()
+        if record_turn or store.get(task.session_id) is None:
+            self._record_session_turn(task, prompt, store)
+        if record_transcript:
             agent_name = getattr(getattr(self.swarm, "conf", None), "name", None) or "Aworld"
-            CliSessionTranscript().record_turn(
-                session_id=self.session_id,
-                user_input=task_content,
-                assistant_output=answer,
-                agent_name=agent_name,
-                task_id=task_id,
+            CliSessionTranscript(root=store.root, use_runtime_state=True).record_turn(
+                session_id=task.session_id, user_input=prompt,
+                assistant_output=answer, agent_name=agent_name, task_id=task.id,
             )
-        except Exception as exc:
-            logger.debug(f"Failed to record CLI session transcript: {exc}")
+        if answer and not context.task_output:
+            context.task_output = answer
+        checkpoint = await get_context_manager().save_context(context)
+        manifest = checkpoint.metadata.resume_manifest or {}
+        store.patch_session_metadata(
+            task.session_id,
+            checkpoint_version=checkpoint.version,
+            checkpoint_scope_id=context.task_input_object.checkpoint_scope.scope_id,
+            **manifest,
+        )
 
     def _load_hooks(self) -> Dict[str, List[ExecutorHook]]:
         """
@@ -1082,7 +1110,34 @@ class LocalAgentExecutor(BaseAgentExecutor):
         task_content = hook_kwargs.get('task_content', task_content) or hook_kwargs.get('user_message', task_content)
         # Get updated image_urls from kwargs (FileParseHook may have added images)
         image_urls = hook_kwargs.get('image_urls', image_urls) or []
-        restored_messages = self._consume_restored_messages()
+        store = self._session_store()
+        record = store.get(session_id)
+        agent_ids = self._goal_agent_ids()
+        root_agent = getattr(self.swarm, "communicate_agent", None)
+        if isinstance(root_agent, list):
+            root_agent = root_agent[0] if root_agent else None
+        root_agent_name = getattr(root_agent, "name", None)
+        root_agent_name = root_agent_name() if callable(root_agent_name) else root_agent_name
+        if root_agent_name is None and len(agent_ids) == 1:
+            root_agent_name = next(iter(agent_ids))
+        stored = record.metadata if record is not None else {}
+        recorded_ids = stored.get("agent_ids_by_name")
+        root_agent_id = getattr(root_agent, "id", None)
+        root_agent_id = root_agent_id() if callable(root_agent_id) else root_agent_id
+        if not isinstance(root_agent_id, str):
+            root_agent_id = agent_ids.get(root_agent_name)
+        if (
+            root_agent_name in agent_ids and isinstance(recorded_ids, dict)
+            and isinstance(recorded_ids.get(root_agent_name), str)
+        ):
+            root_agent_id = recorded_ids[root_agent_name]
+
+        def transcript_messages() -> list[dict[str, str]]:
+            return CliSessionTranscript(root=store.root, use_runtime_state=True).render_for_openai_messages(session_id)
+
+        explicit_restore = getattr(self, "_aworld_cli_restore_session_id", None) == session_id
+        if explicit_restore:
+            self._consume_restored_messages()
 
         # 1. Build task input
         task_input = TaskInput(
@@ -1091,7 +1146,7 @@ class LocalAgentExecutor(BaseAgentExecutor):
             task_id=task_id,
             task_content=task_content,
             origin_user_input=original_task_content,
-            messages=restored_messages,
+            model=root_agent_id,
             metadata={
                 "requested_skill_names": list(requested_skill_names or []),
             },
@@ -1121,28 +1176,24 @@ class LocalAgentExecutor(BaseAgentExecutor):
         # Resolve runtime-visible skills immediately before context initialization.
         task_skill_activation_evidence = self._resolve_swarm_skills(task_input)
 
-        # 4. Build context
-        async def build_context(_task_input: TaskInput, _swarm: Swarm, _workspace) -> ApplicationContext:
-            """Build application context from task input and swarm."""
-            resume_checkpoint = bool(
-                getattr(self, "_resume_context_checkpoint_once", False)
-            )
-            self._context_checkpoint_restored_for_task = False
-            context_kwargs = {
-                "workspace": _workspace,
-                "context_config": self.context_config,
-            }
-            if resume_checkpoint:
-                context_kwargs["use_checkpoint"] = True
-            _context = await ApplicationContext.from_input(_task_input, **context_kwargs)
-            if resume_checkpoint:
-                self._resume_context_checkpoint_once = False
-                self._context_checkpoint_restored_for_task = True
-            _context.get_config().debug_mode=True
-            await _context.init_swarm_state(_swarm)
-            return _context
-
-        context = await build_context(task_input, self.swarm, workspace)
+        context = await ApplicationContext.from_input(
+            task_input, workspace=workspace, context_config=self.context_config,
+            use_checkpoint=True, load_history=False,
+        )
+        resume_service = SessionResumeService()
+        prior_manifest = resume_service.prepare_history(
+            context, root_agent_name=root_agent_name, agent_ids=agent_ids,
+            session_metadata=stored,
+            has_prior_turn=explicit_restore or bool(record and record.turn_count),
+            transcript=transcript_messages,
+        )
+        self._context_checkpoint_restored_for_task = context.resume_outcome.status == "restored"
+        self._resume_context_checkpoint_once = False
+        self._aworld_cli_restore_session_id = None
+        if context.resume_outcome.warning:
+            logger.warning(context.resume_outcome.warning)
+        context.get_config().debug_mode = True
+        await context.init_swarm_state(self.swarm)
 
         # Set workspace_path for hook system (CLI working directory)
         context.execution_scope = "cli_interactive"
@@ -1166,7 +1217,6 @@ class LocalAgentExecutor(BaseAgentExecutor):
         context = hook_kwargs.get('context', context)
         context.workspace_path = os.getcwd()
         self._attest_context_entry_point(context)
-        context.set_state("context_entry_point", self._context_entry_point())
         if runtime is not None and getattr(runtime, "_steering", None) is not None:
             context._aworld_cli_steering = runtime._steering
 
@@ -1243,7 +1293,6 @@ class LocalAgentExecutor(BaseAgentExecutor):
 
         # 6. Build task with context and observation
         self._attest_context_entry_point(context)
-        context.set_state("context_entry_point", self._context_entry_point())
         direct_run_budget = direct_run_task_budget()
         task = Task(
             id=context.task_id,
@@ -1289,6 +1338,13 @@ class LocalAgentExecutor(BaseAgentExecutor):
         # Get updated task from kwargs
         task = hook_kwargs.get('task', task)
         bind_effective_async_policy(task.context, await self.resolve_session_async_policy(session_id))
+        resume_service.restore_work_progress(
+            task.context, prior_manifest,
+            source=getattr(self, "_resume_goal_work_scope_once", None),
+            source_agent_ids=getattr(self, "_resume_goal_agent_ids_once", None),
+        )
+        self._resume_goal_work_scope_once = None
+        self._resume_goal_agent_ids_once = None
 
         return task
 
@@ -1910,9 +1966,15 @@ class LocalAgentExecutor(BaseAgentExecutor):
         Ambiguous names are deliberately excluded, never guessed.
         """
         groups = {}
-        for agent in (getattr(self.swarm, "agents", None) or {}).values():
-            name = agent.name() if callable(agent.name) else agent.name
-            groups.setdefault(name, []).append(agent.id())
+        agents = getattr(self.swarm, "agents", None)
+        members = agents.values() if isinstance(agents, dict) else self._iter_swarm_agents()
+        for agent in members:
+            name = getattr(agent, "name", None)
+            name = name() if callable(name) else name
+            identity = getattr(agent, "id", None)
+            identity = identity() if callable(identity) else identity
+            if isinstance(name, str) and isinstance(identity, str):
+                groups.setdefault(name, []).append(identity)
         return {name: ids[0] for name, ids in groups.items() if len(ids) == 1}
 
     def request_goal_pause(self) -> None:
@@ -1984,15 +2046,6 @@ class LocalAgentExecutor(BaseAgentExecutor):
             if _previous_goal_context is not None:
                 from aworld.core.context.work_progress import carry_goal_work_state
                 carry_goal_work_state(_previous_goal_context, task.context)
-            resume_scope = getattr(self, "_resume_goal_work_scope_once", None)
-            if resume_scope is not None:
-                from aworld.core.context.work_progress import resume_goal_work_state
-                old_ids = getattr(self, "_resume_goal_agent_ids_once", {})
-                new_ids = self._goal_agent_ids()
-                mapping = {old_id: new_ids[name] for name, old_id in old_ids.items() if name in new_ids}
-                resume_goal_work_state(task.context, **resume_scope, agent_id_mapping=mapping)
-                self._resume_goal_work_scope_once = None
-                self._resume_goal_agent_ids_once = None
             raw_skill_activation_evidence = getattr(
                 task,
                 "_aworld_cli_skill_activation_evidence",
@@ -2009,16 +2062,7 @@ class LocalAgentExecutor(BaseAgentExecutor):
             self.last_skill_activation_evidence = task_skill_activation_evidence
             try:
                 if not internal_acceptance_segment:
-                    (self._async_session_store or CliSessionStore()).record_turn(
-                        session_id=self.session_id,
-                        cwd=os.getcwd(),
-                        agent_name=getattr(getattr(self.swarm, "conf", None), "name", None) or "Aworld",
-                        mode=getattr(self, "_session_mode", "interactive"),
-                        prompt=task_content,
-                        task_id=getattr(task, "id", None),
-                        source_type=getattr(self, "_session_source_type", None),
-                        source_location=getattr(self, "_session_source_location", None),
-                    )
+                    self._record_session_turn(task, task_content, self._session_store())
             except Exception as exc:
                 logger.debug(f"Failed to record CLI session turn: {exc}")
             self.context = getattr(task, "context", None)
@@ -3026,12 +3070,10 @@ class LocalAgentExecutor(BaseAgentExecutor):
                 )
                 self._publish_hud_task_finished(task.id, task_status="idle")
                 self._reset_active_steering_buffer()
-                if not internal_acceptance_segment:
-                    self._record_cli_session_transcript_turn(
-                        task_content=task_content,
-                        answer=answer,
-                        task_id=task.id,
-                    )
+                await self._persist_session_turn(
+                    task, prompt=task_content, answer=answer, record_turn=False,
+                    record_transcript=not internal_acceptance_segment,
+                )
                 for _, result in task_completed_results:
                     system_message = getattr(result, "system_message", None)
                     if system_message:
@@ -3181,17 +3223,13 @@ class LocalAgentExecutor(BaseAgentExecutor):
         # caller supplied an isolated control root.
         workspace_base = runtime_state_path(
             "workspaces",
-            default=Path.cwd() / ".aworld" / "workspaces",
+            default=self._session_store().root / ".aworld" / "workspaces",
         )
-        os.environ['WORKSPACE_PATH'] = str(workspace_base)
-        workspace_base.mkdir(parents=True, exist_ok=True)
-        
-        # Create workspace storage path
-        workspace_path = workspace_base / session_id
+        workspace_path = workspace_base / resolve_checkpoint_scope(session_id).relative_path.name
         
         # Create local workspace
         workspace = WorkSpace.from_local_storages(
-            session_id=session_id,
+            workspace_id=session_id,
             storage_path=str(workspace_path)
         )
         

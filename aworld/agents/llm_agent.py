@@ -130,6 +130,7 @@ from aworld.memory.models import (
     MemoryToolMessage,
 )
 from aworld.memory.history_replay import causalize_memory_history
+from aworld.core.context.session_resume import read_session_memory
 from aworld.models.llm import (
     ModelResponseParser,
     acall_llm_model,
@@ -4386,11 +4387,29 @@ class LLMAgent(BaseAgent[Observation, List[ActionModel]]):
                 message.context.get_config().get_agent_context_config(self.id())
             )
             agent_memory_config = agent_context_config.to_memory_config()
-        histories = memory.get_last_n(
-            agent_memory_config.history_rounds,
-            filters=filters,
-            agent_memory_config=agent_memory_config,
-        )
+        resume = getattr(message.context, "resume_outcome", None)
+        if resume is not None and resume.history_source == "memory_store":
+            aliases = message.context.session_memory_agent_ids.get(self.name(), [self.id()])
+            histories = read_session_memory(
+                memory, session_id=message.context.session_id, user_id=message.context.user_id,
+                agent_ids=aliases,
+            )
+            # Only the active task's system prompt applies to the new turn.
+            system_messages = [
+                item for item in histories
+                if isinstance(item, MemorySystemMessage) and item.task_id == message.context.task_id
+            ]
+            histories = system_messages + [
+                item for item in histories if not isinstance(item, MemorySystemMessage)
+            ]
+        else:
+            if resume is not None and resume.history_source == "transcript_fallback":
+                filters.update(session_id=message.context.session_id, task_id=message.context.task_id)
+            histories = memory.get_last_n(
+                agent_memory_config.history_rounds,
+                filters=filters,
+                agent_memory_config=agent_memory_config,
+            )
         histories = causalize_memory_history(histories or [])
         if histories:
             tool_calls_map = {}

@@ -2,8 +2,10 @@ import asyncio
 import logging
 import os
 import traceback
+from pathlib import Path
 from typing import Optional, List
 
+from aworld.core.context.session_resume import CheckpointScope, resolve_checkpoint_scope
 from aworld.output import WorkSpace, Artifact, WorkspaceObserver, ArtifactRepository
 
 
@@ -17,7 +19,9 @@ class ApplicationWorkspace(WorkSpace):
                          **kwargs)
         # Retrieval / chunker is no longer used; keep workspace as a simple artifact store.
 
-    async def add_artifact(self, artifact: Artifact, index: bool = False, **kwargs) -> None:
+    async def add_artifact(
+        self, artifact: Artifact, index: bool = False, *, raise_on_error: bool = False, **kwargs
+    ) -> None:
         """
         Add artifact to workspace.
 
@@ -29,6 +33,10 @@ class ApplicationWorkspace(WorkSpace):
             await super().add_artifact(artifact)
             logging.debug(f"add_artifact#{artifact.artifact_id} finished")
         except Exception as err:
+            from .checkpoint.workspace import CheckpointArtifact
+
+            if raise_on_error or isinstance(artifact, CheckpointArtifact):
+                raise
             logging.warning(f"add_artifact Error is {err}, trace is {traceback.format_exc()}")
 
     async def read_artifact_content(self, artifact_id: str, start_line: int = 0, end_line: int = 10) -> Optional[str]:
@@ -84,8 +92,23 @@ class Workspaces:
     """
     This class is used to get the workspace by its id.
     """
-    async def get_session_workspace(self, session_id: str) -> ApplicationWorkspace:
-        return await load_workspace(session_id)
+    def __init__(self, storage_root: Path | str | None = None):
+        self._storage_root = Path(storage_root).resolve() if storage_root is not None else None
+
+    @property
+    def storage_root(self) -> Path:
+        return self._storage_root or Path.cwd() / ".aworld" / "workspaces"
+
+    def scope_path(self, scope: CheckpointScope) -> Path:
+        return self.storage_root.joinpath(*scope.relative_path.parts[2:])
+
+    async def get_session_workspace(
+        self, session_id: str, *, scope: CheckpointScope | None = None
+    ) -> ApplicationWorkspace:
+        scope = scope or resolve_checkpoint_scope(session_id)
+        return ApplicationWorkspace.from_local_storages(
+            scope.scope_id, storage_path=str(self.scope_path(scope))
+        )
 
 
 workspace_repo = Workspaces()

@@ -318,10 +318,11 @@ class LocalCliAgentBackend:
             ):
                 return "".join(chunks).strip()
 
-        final_answer = self._extract_final_task_answer(outputs)
-        if final_answer:
-            return final_answer
-        return "".join(chunks).strip()
+        answer = self._extract_final_task_answer(outputs) or "".join(chunks).strip()
+        persist_turn = getattr(executor, "_persist_session_turn", None)
+        if callable(persist_turn) and getattr(outputs, "is_complete", True):
+            await persist_turn(task, prompt=text, answer=answer)
+        return answer
 
     async def _stream_outputs(
         self,

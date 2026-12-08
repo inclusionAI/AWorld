@@ -8,6 +8,7 @@ from typing import Dict, Any, Optional, List
 
 from pydantic import BaseModel
 
+from aworld.core.context.session_resume import atomic_write_json
 from aworld.output import Artifact
 
 
@@ -131,8 +132,7 @@ class LocalArtifactRepository(ArtifactRepository):
 
     def _save_index(self, index: Dict[str, Any]) -> None:
         """Save index to file"""
-        with open(self.index_path, 'w') as f:
-            json.dump(index, f, indent=2, ensure_ascii=False, cls=CommonEncoder)
+        atomic_write_json(self.index_path, index)
 
     def store_artifact(self,
                        artifact: Artifact
@@ -158,9 +158,7 @@ class LocalArtifactRepository(ArtifactRepository):
         data = artifact.to_dict()
         # Store content
         content_path = Path(self.artifact_path(artifact.artifact_id))
-        content_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(content_path, 'w') as f:
-            json.dump(data, f, indent=2, ensure_ascii=False, cls=CommonEncoder)
+        atomic_write_json(content_path, data)
 
         if artifact.attachments and artifact.need_save_attachment():
             for attachment in artifact.attachments:
