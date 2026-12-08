@@ -77,8 +77,13 @@ class TurnController:
             self._records.pop(session_id, None)
             return "noop"
 
-        task.cancel()
+        if not task.cancelling():
+            task.cancel()
         return "cancelled"
+
+    def active_task(self, session_id: str) -> asyncio.Task[Any] | None:
+        record = self._records.get(session_id)
+        return record.task if record is not None else None
 
     def has_active_turn(self, session_id: str) -> bool:
         record = self._records.get(session_id)

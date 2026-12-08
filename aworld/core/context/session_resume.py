@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import os
 import re
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from datetime import datetime
 from enum import Enum
+from inspect import isawaitable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -198,6 +200,108 @@ def memory_history_covers_watermark(
         if isinstance(message, MemoryAIMessage):
             pending.extend(call.id for call in message.tool_calls or [])
     return not pending
+
+
+async def close_unpaired_tool_calls_in_memory(
+    memory: Any,
+    *,
+    session_id: str,
+    user_id: str,
+    agent_ids: Sequence[str],
+    fallback_task_id: str | None = None,
+    reason: str = "interrupted_by_steer",
+) -> list[str]:
+    """Close tool calls that lack a result in the interrupted session history."""
+    from aworld.memory.history_replay import causalize_memory_history
+    from aworld.memory.models import MemoryAIMessage, MemoryToolMessage, MessageMetadata
+
+    histories = read_session_memory(
+        memory, session_id=session_id, user_id=user_id, agent_ids=agent_ids,
+    )
+    history = causalize_memory_history(_conversation_history(histories))
+    matched_ids = {msg.tool_call_id for msg in history if isinstance(msg, MemoryToolMessage)}
+    add = getattr(memory, "add", None)
+    if not callable(add):
+        add = memory.memory_store.add
+
+    closed: list[str] = []
+    for msg in history:
+        if not isinstance(msg, MemoryAIMessage):
+            continue
+        for call in msg.tool_calls or []:
+            if not call.id or call.id in matched_ids:
+                continue
+            tool_msg = MemoryToolMessage(
+                tool_call_id=call.id,
+                content=json.dumps(
+                    {"status": "interrupted", "tool_call_id": call.id, "reason": reason},
+                    ensure_ascii=False,
+                ),
+                status="error",
+                metadata=MessageMetadata(
+                    agent_id=msg.agent_id,
+                    agent_name=msg.metadata.get("agent_name") or msg.agent_id,
+                    session_id=msg.session_id or session_id,
+                    task_id=msg.task_id or fallback_task_id,
+                    user_id=msg.user_id or user_id,
+                    ext_info={"synthetic_interrupt_closure": True, "reason": reason},
+                ),
+                memory_type=msg.memory_type if msg.memory_type in ("init", "message") else "message",
+            )
+            result = add(tool_msg)
+            if isawaitable(result):
+                await result
+            matched_ids.add(call.id)
+            closed.append(call.id)
+    return closed
+
+
+async def finalize_interrupted_run(
+    task: Any,
+    outputs: Any = None,
+    *,
+    reason: str = "interrupted_by_steer",
+    join_timeout: float = 1.5,
+) -> list[str]:
+    """Stop the producer before repairing session memory for the next checkpoint."""
+    request_pause = getattr(task, "request_pause", None)
+    if callable(request_pause):
+        request_pause()
+
+    producer = getattr(outputs, "_run_impl_task", None)
+    if isinstance(producer, asyncio.Task):
+        if not producer.done():
+            _, pending = await asyncio.wait({producer}, timeout=join_timeout)
+            if pending:
+                producer.cancel()
+        await asyncio.gather(producer, return_exceptions=True)
+
+    context = getattr(task, "context", None)
+    session_id = getattr(context, "session_id", None) or getattr(task, "session_id", None)
+    if not session_id:
+        return []
+    user_id = getattr(context, "user_id", None) or getattr(task, "user_id", None) or "user"
+    aliases = getattr(context, "session_memory_agent_ids", None) or {}
+    agent_ids = dict.fromkeys(agent_id for ids in aliases.values() for agent_id in ids if agent_id)
+    swarm_agents = getattr(getattr(task, "swarm", None), "agents", None)
+    if isinstance(swarm_agents, Mapping):
+        agent_ids.update(dict.fromkeys(swarm_agents))
+    task_input = getattr(context, "task_input_object", None)
+    if agent_id := getattr(task_input, "agent_id", None):
+        agent_ids[agent_id] = None
+    if not agent_ids:
+        return []
+
+    from aworld.memory.main import MemoryFactory
+
+    return await close_unpaired_tool_calls_in_memory(
+        MemoryFactory.instance(),
+        session_id=session_id,
+        user_id=user_id,
+        agent_ids=list(agent_ids),
+        fallback_task_id=getattr(task, "id", None) or getattr(context, "task_id", None),
+        reason=reason,
+    )
 
 
 class SessionResumeService:

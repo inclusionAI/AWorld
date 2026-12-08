@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable
+from contextlib import aclosing
 from datetime import datetime
 from functools import partial
 from inspect import Parameter, isawaitable, signature
@@ -9,6 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Protocol
 
+from aworld.core.common import TaskStatusValue
+from aworld.core.context.session_resume import finalize_interrupted_run
 from aworld.runner import Runners
 
 from aworld_gateway.agent_resolver import AgentResolver
@@ -20,7 +23,7 @@ from aworld_cli.core.command_bridge import CommandBridge
 from aworld_cli.commands.async_cmd import is_async_session_command
 from aworld_cli.core.session_store import CliSessionStore
 from aworld_cli.core.tool_filter import temporary_tool_filter
-from aworld_cli.steering import STEERING_CAPTURED_ACK, SessionSteeringRuntime
+from aworld_cli.steering import STEERING_CAPTURED_ACK, SessionSteeringRuntime, SteeringStrategy
 from aworld_cli.steering.observability import (
     log_applied_steering_event,
     log_queued_steering_event,
@@ -128,7 +131,7 @@ class LocalCliAgentBackend:
                     on_output=on_output,
                 )
         finally:
-            runtime._steering.end_task(session_id, clear_pending=True)
+            runtime._steering.end_task(session_id)
             await self._release_active_session(session_id, current_task)
             if executor is not None and hasattr(executor, "cleanup_resources"):
                 cleanup_result = executor.cleanup_resources()
@@ -205,9 +208,9 @@ class LocalCliAgentBackend:
         runtime: SessionSteeringRuntime,
         session_id: str,
         text: str,
+        strategy: SteeringStrategy = "enqueue",
     ) -> str:
-        item = runtime._steering.enqueue_text(session_id, text)
-        runtime.request_session_interrupt(session_id)
+        item = runtime.enqueue_session_steering(session_id, text, strategy=strategy)
         snapshot = runtime.steering_snapshot(session_id)
         log_queued_steering_event(
             workspace_path=runtime.workspace_path,
@@ -216,6 +219,26 @@ class LocalCliAgentBackend:
             steering_item=item,
         )
         return STEERING_CAPTURED_ACK
+
+    def interrupt_session(
+        self,
+        session_id: str,
+        *,
+        text: str | None = None,
+        target_task_id: str | None = None,
+        target_run_id: str | None = None,
+        target_task_epoch: int | None = None,
+    ) -> bool:
+        runtime = self._session_runtime_by_id.get(session_id)
+        if runtime is None:
+            return False
+        return runtime._steering.request_interrupt(
+            session_id,
+            target_task_id=target_task_id,
+            target_run_id=target_run_id,
+            target_task_epoch=target_task_epoch,
+            text=text,
+        )
 
     async def _run_with_session_steering(
         self,
@@ -271,58 +294,107 @@ class LocalCliAgentBackend:
         runtime = getattr(executor, "_base_runtime", None)
         steering = getattr(runtime, "_steering", None) if runtime is not None else None
         if steering is not None and session_id:
-            steering.begin_task(session_id, task_id)
+            steering.bind_active_task(session_id, task_id, task)
         outputs = Runners.streamed_run_task(task=task)
+        if hasattr(outputs, "cancel_run_impl_task_on_cleanup"):
+            outputs.cancel_run_impl_task_on_cleanup = False
 
-        async for output in outputs.stream_events():
-            callback_result = on_output(output)
-            if isawaitable(callback_result):
-                await callback_result
+        paused = False
+        try:
+            async with aclosing(outputs.stream_events()) as events:
+                async for output in events:
+                    callback_result = on_output(output)
+                    if isawaitable(callback_result):
+                        await callback_result
 
-            output_type = self._output_type(output)
-            if output_type == "chunk":
-                raw_chunk = getattr(output, "data", None)
-                tool_calls = getattr(raw_chunk, "tool_calls", None) or []
-                if tool_calls and await self._should_pause_for_queued_steering_checkpoint(
-                    executor=executor,
-                    task_id=task_id,
-                    checkpoint="before_tool_call",
-                    current_tool=self._tool_name_from_call(tool_calls[0]),
-                    partial_answer="".join(chunks).strip(),
-                ):
-                    return "".join(chunks).strip()
+                    output_type = self._output_type(output)
+                    if output_type == "chunk":
+                        raw_chunk = getattr(output, "data", None)
+                        tool_calls = getattr(raw_chunk, "tool_calls", None) or []
+                        if tool_calls and await self._should_pause_for_queued_steering_checkpoint(
+                            executor=executor,
+                            task_id=task_id,
+                            checkpoint="before_tool_call",
+                            current_tool=self._tool_name_from_call(tool_calls[0]),
+                            partial_answer="".join(chunks).strip(),
+                        ):
+                            paused = True
+                            break
 
-            chunk = self._extract_visible_text(output)
-            if output_type == "message" and saw_chunk_output:
-                chunk = ""
-            if output_type == "chunk":
-                saw_chunk_output = True
-            if chunk:
-                chunks.append(chunk)
+                    chunk = self._extract_visible_text(output)
+                    if output_type == "message" and saw_chunk_output:
+                        chunk = ""
+                    if output_type == "chunk":
+                        saw_chunk_output = True
+                    if chunk:
+                        chunks.append(chunk)
 
-            if output_type == "message" and await self._should_pause_for_queued_steering_checkpoint(
-                executor=executor,
-                task_id=task_id,
-                checkpoint="after_message_output",
-                current_tool=self._tool_name_from_output(output),
-                partial_answer="".join(chunks).strip(),
+                    if output_type == "message" and await self._should_pause_for_queued_steering_checkpoint(
+                        executor=executor,
+                        task_id=task_id,
+                        checkpoint="after_message_output",
+                        current_tool=self._tool_name_from_output(output),
+                        partial_answer="".join(chunks).strip(),
+                    ):
+                        paused = True
+                        break
+
+                    if output_type == "tool_call_result" and await self._should_pause_for_queued_steering_checkpoint(
+                        executor=executor,
+                        task_id=task_id,
+                        checkpoint="after_tool_result",
+                        current_tool=getattr(output, "tool_name", None),
+                        partial_answer="".join(chunks).strip(),
+                    ):
+                        paused = True
+                        break
+
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
+            producer = getattr(outputs, "_run_impl_task", None)
+            if (
+                not paused and isinstance(producer, asyncio.Task)
+                and getattr(task, "task_status", None) != TaskStatusValue.INTERRUPTED
             ):
-                return "".join(chunks).strip()
+                await asyncio.shield(producer)
+            paused = paused or (
+                steering is not None
+                and getattr(task, "task_status", None) == TaskStatusValue.INTERRUPTED
+                and steering.snapshot(session_id).get("interrupt_requested")
+            )
+            if not paused and isinstance(producer, asyncio.Task) and not producer.done():
+                await asyncio.shield(producer)
+        except asyncio.CancelledError:
+            await self._persist_interrupted_stream(
+                executor, task, outputs, text, "".join(chunks).strip(), reason="gateway_cancelled",
+            )
+            raise
+        except Exception:
+            producer = getattr(outputs, "_run_impl_task", None)
+            if isinstance(producer, asyncio.Task) and not producer.done():
+                producer.cancel()
+                await asyncio.gather(producer, return_exceptions=True)
+            raise
 
-            if output_type == "tool_call_result" and await self._should_pause_for_queued_steering_checkpoint(
-                executor=executor,
-                task_id=task_id,
-                checkpoint="after_tool_result",
-                current_tool=getattr(output, "tool_name", None),
-                partial_answer="".join(chunks).strip(),
-            ):
-                return "".join(chunks).strip()
+        if paused:
+            answer = "".join(chunks).strip()
+            await self._persist_interrupted_stream(
+                executor, task, outputs, text, answer, reason="gateway_hard_steer",
+            )
+            return answer
 
         answer = self._extract_final_task_answer(outputs) or "".join(chunks).strip()
         persist_turn = getattr(executor, "_persist_session_turn", None)
         if callable(persist_turn) and getattr(outputs, "is_complete", True):
             await persist_turn(task, prompt=text, answer=answer)
         return answer
+
+    @staticmethod
+    async def _persist_interrupted_stream(executor, task, outputs, prompt, answer, *, reason: str) -> None:
+        await finalize_interrupted_run(task, outputs, reason=reason)
+        persist_turn = getattr(executor, "_persist_session_turn", None)
+        if callable(persist_turn):
+            await persist_turn(task, prompt=prompt, answer=answer, record_transcript=False)
 
     async def _stream_outputs(
         self,

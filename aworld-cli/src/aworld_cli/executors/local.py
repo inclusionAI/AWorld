@@ -10,8 +10,10 @@ import re
 import shutil
 import traceback
 import uuid
+from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime
+from inspect import Parameter, signature
 from pathlib import Path
 from time import monotonic
 from typing import Optional, List, Dict, Any, Union
@@ -25,14 +27,18 @@ from rich.text import Text
 
 from aworld.config import TaskConfig
 from aworld.core.agent.swarm import Swarm
-from aworld.core.common import Observation
+from aworld.core.common import Observation, TaskStatusValue
 from aworld.core.context.amni import TaskInput, ApplicationContext
 from aworld.core.context.amni.config import AmniConfigFactory, AmniConfigLevel
 from aworld.core.context.compiler.parity import _issue_context_entrypoint_claim
 from aworld.core.context.execution_state import (
     ARTIFACT_MEDIA_RECOVERY_EXHAUSTED_REASON,
 )
-from aworld.core.context.session_resume import SessionResumeService, resolve_checkpoint_scope
+from aworld.core.context.session_resume import (
+    SessionResumeService,
+    finalize_interrupted_run,
+    resolve_checkpoint_scope,
+)
 from aworld.core.task import Task, TaskResponse
 from aworld.core.async_policy import (
     bind_effective_async_policy,
@@ -648,7 +654,9 @@ class LocalAgentExecutor(BaseAgentExecutor):
         pending_count = int(snapshot.get("pending_count", 0) or 0)
         interrupt_requested = bool(snapshot.get("interrupt_requested"))
 
-        should_pause = pending_count > 0 or interrupt_requested
+        should_pause = interrupt_requested or (
+            self._active_steering_event_mode_enabled() and pending_count > 0
+        )
         hook_results = await self._run_plugin_task_hook(
             "steering_checkpoint",
             {
@@ -1176,22 +1184,29 @@ class LocalAgentExecutor(BaseAgentExecutor):
         # Resolve runtime-visible skills immediately before context initialization.
         task_skill_activation_evidence = self._resolve_swarm_skills(task_input)
 
-        context = await ApplicationContext.from_input(
-            task_input, workspace=workspace, context_config=self.context_config,
-            use_checkpoint=True, load_history=False,
-        )
+        from_input = ApplicationContext.from_input
+        context_options = {"workspace": workspace, "context_config": self.context_config}
+        parameters = signature(from_input).parameters
+        if "use_checkpoint" in parameters or any(
+            param.kind == Parameter.VAR_KEYWORD for param in parameters.values()
+        ):
+            context_options.update(use_checkpoint=True, load_history=False)
+        context = await from_input(task_input, **context_options)
         resume_service = SessionResumeService()
-        prior_manifest = resume_service.prepare_history(
-            context, root_agent_name=root_agent_name, agent_ids=agent_ids,
-            session_metadata=stored,
-            has_prior_turn=explicit_restore or bool(record and record.turn_count),
-            transcript=transcript_messages,
-        )
-        self._context_checkpoint_restored_for_task = context.resume_outcome.status == "restored"
+        prior_manifest = None
+        if isinstance(context, ApplicationContext):
+            prior_manifest = resume_service.prepare_history(
+                context, root_agent_name=root_agent_name, agent_ids=agent_ids,
+                session_metadata=stored,
+                has_prior_turn=explicit_restore or bool(record and record.turn_count),
+                transcript=transcript_messages,
+            )
+        outcome = getattr(context, "resume_outcome", None)
+        self._context_checkpoint_restored_for_task = bool(outcome and outcome.status == "restored")
         self._resume_context_checkpoint_once = False
         self._aworld_cli_restore_session_id = None
-        if context.resume_outcome.warning:
-            logger.warning(context.resume_outcome.warning)
+        if outcome and outcome.warning:
+            logger.warning(outcome.warning)
         context.get_config().debug_mode = True
         await context.init_swarm_state(self.swarm)
 
@@ -1202,10 +1217,15 @@ class LocalAgentExecutor(BaseAgentExecutor):
         if getattr(context, "context_info", None) is None:
             context.context_info = {}
         context.context_info["execution_scope"] = "cli_interactive"
-        context.workspace_path = os.getcwd()
+        workspace_path = getattr(self, "_working_directory", None) or os.getcwd()
+        context.workspace_path = workspace_path
         runtime = getattr(self, "_base_runtime", None)
-        if runtime is not None and getattr(runtime, "_steering", None) is not None:
-            context._aworld_cli_steering = runtime._steering
+        steering = getattr(runtime, "_steering", None)
+        if steering is not None:
+            bind_workspace = getattr(steering, "bind_workspace", None)
+            if callable(bind_workspace):
+                bind_workspace(workspace_path)
+            context._aworld_cli_steering = steering
 
         # 🔥 Hook: POST_BUILD_CONTEXT
         hook_kwargs = {
@@ -1215,10 +1235,10 @@ class LocalAgentExecutor(BaseAgentExecutor):
         hook_result = await self._execute_hooks(ExecutorHookPoint.POST_BUILD_CONTEXT, **hook_kwargs)
         # Get updated context from kwargs
         context = hook_kwargs.get('context', context)
-        context.workspace_path = os.getcwd()
+        context.workspace_path = workspace_path
         self._attest_context_entry_point(context)
-        if runtime is not None and getattr(runtime, "_steering", None) is not None:
-            context._aworld_cli_steering = runtime._steering
+        if steering is not None:
+            context._aworld_cli_steering = steering
 
         # 🔥 Hook: POST_INPUT_PARSE (after context is ready)
         # FileParseHook processes @filename references here
@@ -1338,11 +1358,12 @@ class LocalAgentExecutor(BaseAgentExecutor):
         # Get updated task from kwargs
         task = hook_kwargs.get('task', task)
         bind_effective_async_policy(task.context, await self.resolve_session_async_policy(session_id))
-        resume_service.restore_work_progress(
-            task.context, prior_manifest,
-            source=getattr(self, "_resume_goal_work_scope_once", None),
-            source_agent_ids=getattr(self, "_resume_goal_agent_ids_once", None),
-        )
+        if prior_manifest is not None and isinstance(task.context, ApplicationContext):
+            resume_service.restore_work_progress(
+                task.context, prior_manifest,
+                source=getattr(self, "_resume_goal_work_scope_once", None),
+                source_agent_ids=getattr(self, "_resume_goal_agent_ids_once", None),
+            )
         self._resume_goal_work_scope_once = None
         self._resume_goal_agent_ids_once = None
 
@@ -2069,10 +2090,7 @@ class LocalAgentExecutor(BaseAgentExecutor):
             runtime = getattr(self, "_base_runtime", None)
             steering = getattr(runtime, "_steering", None) if runtime is not None else None
             if steering is not None and self.session_id:
-                try:
-                    steering.begin_task(self.session_id, task.id)
-                except Exception:
-                    pass
+                steering.bind_active_task(self.session_id, task.id, task)
             self._publish_hud_task_started(task)
             await self._run_plugin_task_hook(
                 "task_started",
@@ -2091,7 +2109,12 @@ class LocalAgentExecutor(BaseAgentExecutor):
             }
             hook_result = await self._execute_hooks(ExecutorHookPoint.PRE_RUN_TASK, **hook_kwargs)
             # Get updated task from kwargs
-            task = hook_kwargs.get('task', task)
+            updated_task = hook_kwargs.get('task', task)
+            if updated_task is not task:
+                task = updated_task
+                self.context = getattr(task, "context", None)
+                if steering is not None and self.session_id:
+                    steering.bind_active_task(self.session_id, task.id, task)
             if isinstance(task, Task):
                 state = self._goal_session_state()
                 if state.get("active") and state.get("__plugin_state__") is not None:
@@ -2116,6 +2139,8 @@ class LocalAgentExecutor(BaseAgentExecutor):
                 
                 # Get streaming outputs
                 outputs = Runners.streamed_run_task(task=task)
+                if hasattr(outputs, "cancel_run_impl_task_on_cleanup"):
+                    outputs.cancel_run_impl_task_on_cleanup = False
 
                 # Process stream events
                 answer = ""
@@ -2124,7 +2149,7 @@ class LocalAgentExecutor(BaseAgentExecutor):
                 
                 saved_any_round = internal_acceptance_segment
 
-                async def consume_stream():
+                async def consume_stream(events):
                     """Consume stream events and collect outputs with beautiful formatting."""
                     nonlocal answer, last_message_output, stream_token_stats, saved_any_round
                     stream_token_stats = StreamTokenStats()
@@ -2163,7 +2188,7 @@ class LocalAgentExecutor(BaseAgentExecutor):
                                 from .._globals import console as global_console
                                 self.console = global_console
 
-                            async for output in outputs.stream_events():
+                            async for output in events:
                                 if not self.console:
                                     continue
 
@@ -2764,19 +2789,51 @@ class LocalAgentExecutor(BaseAgentExecutor):
                 
                 # Consume all stream events (Ctrl+C raises CancelledError/KeyboardInterrupt → abort and return)
                 try:
-                    await consume_stream()
+                    async with aclosing(outputs.stream_events()) as events:
+                        await consume_stream(events)
+                    if asyncio.current_task().cancelling():
+                        raise asyncio.CancelledError
+                    producer = getattr(outputs, "_run_impl_task", None)
+                    if (
+                        isinstance(producer, asyncio.Task)
+                        and getattr(task, "task_status", None) != TaskStatusValue.INTERRUPTED
+                    ):
+                        await asyncio.wait({producer})
+                    if (
+                        steering is not None
+                        and self.session_id
+                        and getattr(task, "task_status", None) == TaskStatusValue.INTERRUPTED
+                        and steering.snapshot(self.session_id).get("interrupt_requested")
+                    ):
+                        raise _PauseForQueuedSteeringCheckpoint()
                     await drain_background_subagents(task)
                 except _PauseForQueuedSteeringCheckpoint:
+                    await finalize_interrupted_run(task, outputs, reason="paused_for_steering_checkpoint")
+                    await self._persist_session_turn(
+                        task, prompt=task_content, answer=answer or "",
+                        record_turn=False, record_transcript=False,
+                    )
                     self._reset_active_steering_buffer()
                     self._publish_hud_task_finished(task.id, task_status="idle")
                     return answer or ""
                 except (asyncio.CancelledError, KeyboardInterrupt):
+                    await finalize_interrupted_run(task, outputs, reason="task_interrupted")
+                    await self._persist_session_turn(
+                        task, prompt=task_content, answer=answer or "",
+                        record_turn=False, record_transcript=False,
+                    )
                     self._reset_active_steering_buffer()
                     if self._active_steering_event_mode_enabled():
                         self._emit_active_steering_event("system_notice", text="Interrupted.")
                     elif self.console:
                         self.console.print("\n[yellow]⏹ Interrupted.[/yellow]")
                     return await self._handle_task_interrupted(task, answer=answer)
+                except Exception:
+                    producer = getattr(outputs, "_run_impl_task", None)
+                    if isinstance(producer, asyncio.Task) and not producer.done():
+                        producer.cancel()
+                        await asyncio.gather(producer, return_exceptions=True)
+                    raise
 
                 def _coerce_final_answer(value: Any) -> str:
                     if value is None:
