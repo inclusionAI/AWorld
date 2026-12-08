@@ -70,6 +70,8 @@ class SubTaskRecord:
     updated_at: str = field(default_factory=_now)
     completed_at: str | None = None
     reply_target: dict[str, Any] | None = None
+    sandbox_attach_descriptor: dict[str, Any] | None = None
+    dispatched_to_worker: bool = False
 
 
 @dataclass
@@ -360,6 +362,13 @@ class SubTaskHandle:
     interrupt_for_resume: bool = False
 
 
+async def cleanup_background_sandbox(sandbox: Any) -> None:
+    try:
+        await sandbox.cleanup()
+    except Exception as exc:
+        logger.warning(f"Background sandbox cleanup failed: {exc}")
+
+
 class SubTaskRegistry:
     """Own task records and coordinate detached runs within a host workspace."""
 
@@ -397,7 +406,7 @@ class SubTaskRegistry:
         changed = False
         for data in json.loads(self.metadata_file.read_text(encoding="utf-8")):
             record = SubTaskRecord(**data)
-            if record.status in {"pending", "running"}:
+            if record.status in {"pending", "running"} and not record.dispatched_to_worker:
                 record = replace(
                     record, status="interrupted", completed_at=_now(), updated_at=_now(),
                     error="Process exited before subtask completed; resumable from checkpoint",
@@ -409,7 +418,10 @@ class SubTaskRegistry:
         # If the host exited between recording a terminal state and appending
         # its envelope, replay the completion using its deterministic identity.
         for record in self._records.values():
-            if record.origin_source == "agent_spawn" and record.status not in _ACTIVE_STATUSES:
+            if (
+                record.origin_source == "agent_spawn" and not record.dispatched_to_worker
+                and record.status not in _ACTIVE_STATUSES
+            ):
                 self._enqueue_completion(record)
 
     def put(self, record: SubTaskRecord) -> SubTaskRecord:
@@ -441,10 +453,24 @@ class SubTaskRegistry:
     def log_path(self, sub_task_id: str) -> Path:
         return self.tasks_dir / f"{_safe_scope_component(sub_task_id)}.log"
 
+    async def enqueue_distributed(
+        self, record: SubTaskRecord, *, worker, sandbox_id: str | None, timeout_seconds: int,
+    ) -> str:
+        from aworld.core.distributed_async import DistributedSubTaskSpec
+
+        return await worker.enqueue_spec(DistributedSubTaskSpec(
+            sub_task_id=record.sub_task_id, root_session_id=record.root_session_id,
+            sub_session_id=record.sub_session_id, subagent_name=record.subagent_name,
+            directive=record.directive, model=record.model, disallowed_tools=record.disallowed_tools,
+            sandbox_id=sandbox_id, sandbox_attach_descriptor=record.sandbox_attach_descriptor,
+            session_generation=record.session_generation, run_epoch=record.run_epoch,
+            reply_target=record.reply_target, timeout_seconds=timeout_seconds,
+        ))
+
     def launch(
         self, record: SubTaskRecord, runner: Callable[[SubTaskHandle], Awaitable[Any]],
         *, max_concurrent_subtasks: int, child_steering=None, resume_runner=None,
-        trigger_wakeup: bool = True,
+        trigger_wakeup: bool = True, sandbox: Any = None,
     ) -> asyncio.Task:
         parent = self._parents.get(record.root_session_id)
         if parent and record.session_generation <= parent.retired_through and parent.stale_notifier is None:
@@ -460,6 +486,9 @@ class SubTaskRegistry:
         semaphore = self._semaphores.setdefault(
             (record.root_session_id, loop), asyncio.Semaphore(max_concurrent_subtasks),
         )
+        if sandbox is not None:
+            sandbox.acquire_task_ref(record.sub_task_id)
+        released_sandbox = False
 
         def finish(status, *, result=None, error=None):
             task = handle.aworld_task
@@ -475,6 +504,7 @@ class SubTaskRegistry:
             )
 
         async def run():
+            nonlocal released_sandbox
             try:
                 async with semaphore:
                     self.put(replace(record, status="running", started_at=_now(), updated_at=_now()))
@@ -496,11 +526,20 @@ class SubTaskRegistry:
             except Exception as exc:
                 logger.warning(f"Background task {record.sub_task_id} failed: {exc}")
                 finish("failed", error=str(exc))
+            finally:
+                if sandbox is not None:
+                    released_sandbox = True
+                    if sandbox.release_task_ref(record.sub_task_id) == 0:
+                        await cleanup_background_sandbox(sandbox)
 
         task = loop.create_task(run(), name=f"subtask:{record.sub_task_id}")
         handle.asyncio_task = task
 
         def finalize(completed):
+            # A task cancelled before entering run() never executes its finally block.
+            if sandbox is not None and not released_sandbox:
+                if sandbox.release_task_ref(record.sub_task_id) == 0:
+                    loop.create_task(cleanup_background_sandbox(sandbox))
             current = self.get_record(*key)
             if completed.cancelled() and current.run_epoch == record.run_epoch and current.status in {
                 "pending", "running",

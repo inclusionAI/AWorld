@@ -772,21 +772,40 @@ class SubagentManager:
                     )
 
             if background:
+                from aworld.core.async_subtask import cleanup_background_sandbox
+
                 explicit_remaining = None
                 if delegation_spec is not None and delegation_spec.deadline is not None:
                     explicit_remaining = delegation_spec.deadline.timestamp() - time.time()
                 background_timeout = kwargs.get("background_timeout")
                 budgets = [value for value in (background_timeout, explicit_remaining) if value is not None]
-                return await self._run_background_child(
-                    cloned_agent, current_context, sub_task_id, directive,
-                    root_session_id=kwargs.get("root_session_id"),
-                    timeout=min(budgets) if budgets else None,
-                    resume=kwargs.get("resume_from_checkpoint", False),
-                    run_epoch=kwargs.get("run_epoch"),
-                    child_steering=kwargs.get("child_steering"),
-                    on_task_created=kwargs.get("on_task_created"),
-                    on_stream_output=kwargs.get("on_stream_output"),
+                sandbox = getattr(cloned_agent, "sandbox", None)
+                retained_sandbox = None
+                if (
+                    (policy is None or policy.sandbox_sharing == "shared")
+                    and callable(getattr(sandbox, "acquire_task_ref", None))
+                ):
+                    retained_sandbox = sandbox
+                owns_ref = (
+                    retained_sandbox is not None and retained_sandbox is not kwargs.get("retained_sandbox")
                 )
+                if owns_ref:
+                    retained_sandbox.acquire_task_ref(sub_task_id)
+                try:
+                    return await self._run_background_child(
+                        cloned_agent, current_context, sub_task_id, directive,
+                        root_session_id=kwargs.get("root_session_id"),
+                        timeout=min(budgets) if budgets else None,
+                        resume=kwargs.get("resume_from_checkpoint", False),
+                        run_epoch=kwargs.get("run_epoch"),
+                        child_steering=kwargs.get("child_steering"),
+                        on_task_created=kwargs.get("on_task_created"),
+                        on_stream_output=kwargs.get("on_stream_output"),
+                        retained_sandbox=retained_sandbox,
+                    )
+                finally:
+                    if owns_ref and retained_sandbox.release_task_ref(sub_task_id) == 0:
+                        await cleanup_background_sandbox(retained_sandbox)
 
             # Step 5: Execute subagent with sub_context
             # Create a Task with the sub_context
@@ -1219,9 +1238,16 @@ class SubagentManager:
                 return child_result
             return f"[Exception] Subagent '{name}' crashed: {str(e)}"
 
+    def background_sandbox(self, name: str):
+        info = self._available_subagents.get(name)
+        if info is None:
+            return None
+        source = info.agent_instance if info.source == "team_member" else self.agent
+        return getattr(source, "sandbox", None)
+
     async def _run_background_child(
         self, agent, parent, sub_task_id, directive, *, timeout, resume, run_epoch,
-        root_session_id, child_steering, on_task_created, on_stream_output,
+        root_session_id, child_steering, on_task_created, on_stream_output, retained_sandbox=None,
     ) -> str:
         from aworld.core.agent.swarm import Swarm
         from aworld.core.common import TaskStatusValue
@@ -1303,6 +1329,7 @@ class SubagentManager:
             swarm=Swarm(agent), context=context, timeout=timeout, detached_lifetime=True,
             trajectory_task_epoch=run_epoch,
         )
+        task._retained_background_sandbox = retained_sandbox
         context.set_task(task)
         resume_service.restore_work_progress(context, manifest)
         if on_task_created is not None:

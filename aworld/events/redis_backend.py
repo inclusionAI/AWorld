@@ -3,10 +3,13 @@
 import traceback
 
 from aworld.config import BaseConfig
+from aworld.core.distributed_async import RedisStreamOutputBus
 from aworld.core.event.base import Constants, Message
 from aworld.events import InMemoryEventbus
 from aworld.events.serialization import dumps_message, loads_message
 from aworld.logs.util import logger
+
+__all__ = ["RedisConfig", "RedisEventbus", "RedisStreamOutputBus"]
 
 
 class RedisConfig(BaseConfig):

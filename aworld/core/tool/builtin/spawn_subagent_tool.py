@@ -35,6 +35,7 @@ from aworld.core.async_policy import (
 )
 from aworld.core.async_subtask import SubTaskRecord, SubTaskRegistry
 from aworld.core.context.session_resume import resolve_checkpoint_scope
+from aworld.core.distributed_async import get_distributed_async_runtime
 from aworld.core.tool.base import AsyncTool, ToolFactory
 from aworld.core.tool.action import ToolAction
 from aworld.core.common import Observation, ActionModel, ToolActionInfo, ParamInfo, ActionResult
@@ -1052,7 +1053,18 @@ class SpawnSubagentTool(AsyncTool):
             await manager.ensure_candidates_discovered()
         return manager
 
+    @staticmethod
+    def _shared_background_sandbox(manager, name, policy):
+        if policy.sandbox_sharing == "shared":
+            resolve_sandbox = getattr(type(manager), "background_sandbox", None)
+            if callable(resolve_sandbox):
+                return resolve_sandbox(manager, name)
+        return None
+
     def _launch_background(self, registry, record, manager, context, policy, *, resume=False):
+        sandbox = self._shared_background_sandbox(manager, record.subagent_name, policy)
+        if not callable(getattr(sandbox, "acquire_task_ref", None)):
+            sandbox = None
         # CLI hosts register the provider hook when their executor package is
         # imported. Core-only installations can still run detached children.
         try:
@@ -1103,6 +1115,7 @@ class SpawnSubagentTool(AsyncTool):
                     background_timeout=policy.background_timeout_seconds,
                     resume_from_checkpoint=resume, run_epoch=record.run_epoch,
                     on_task_created=on_task_created, on_stream_output=on_stream_output,
+                    retained_sandbox=sandbox,
                     **({"model": record.model} if record.model else {}),
                 )
                 if result:
@@ -1116,6 +1129,7 @@ class SpawnSubagentTool(AsyncTool):
             record, run, child_steering=steering, resume_runner=resume_runner,
             max_concurrent_subtasks=policy.max_concurrent_subtasks,
             trigger_wakeup=policy.enable_wakeup_merge and not policy.one_shot_host and not policy.drain_before_exit,
+            sandbox=sandbox,
         )
         if drain_tasks is not None:
             drain_tasks.add(task)
@@ -1161,20 +1175,44 @@ class SpawnSubagentTool(AsyncTool):
         session_generation = int(
             context_info.get("session_generation", getattr(context, "session_generation", 0)) or 0
         )
+        policy = get_agent_async_policy(context, getattr(manager, "agent", None))
+        descriptor = None
+        sandbox = self._shared_background_sandbox(manager, name, policy)
+        if getattr(sandbox, "supports_remote_attach", lambda: False)():
+            descriptor = sandbox.get_attach_descriptor()
+        runtime = get_distributed_async_runtime() if policy.backend == "distributed" else None
+        dispatch = bool(
+            runtime is not None and runtime.dispatch_to_worker
+            and (sandbox is None or descriptor is not None)
+        )
         record = SubTaskRecord(
             sub_task_id=task_id, root_session_id=root_id, sub_session_id=scope.scope_id,
             parent_task_id=getattr(context, "task_id", None), subagent_name=name,
             directive=directive, model=params.get("model"), disallowed_tools=disallowed,
             session_generation=session_generation, reply_target=reply_target,
             checkpoint_scope_id=scope.scope_id, output_log_path=str(registry.log_path(task_id)),
+            sandbox_attach_descriptor=descriptor, dispatched_to_worker=dispatch,
         )
-        policy = get_agent_async_policy(context, getattr(manager, "agent", None))
         registry.put(record)
         registry.bind_subtask_before_launch(record)
-        self._launch_background(registry, record, manager, context, policy)
+        if dispatch:
+            try:
+                await registry.enqueue_distributed(
+                    record, worker=runtime.worker,
+                    sandbox_id=sandbox.sandbox_id if sandbox is not None else None,
+                    timeout_seconds=policy.background_timeout_seconds,
+                )
+            except Exception as exc:
+                registry.finish(root_id, task_id, "failed", publish=False, error=str(exc))
+                return self._error_response(f"Could not queue background task '{task_id}'", {"error": str(exc)})
+            if sandbox is not None:
+                sandbox._detach_on_cleanup = True
+        else:
+            self._launch_background(registry, record, manager, context, policy)
         self._last_background_scope = registry, root_id
+        status = "queued" if dispatch else "started"
         return self._background_response(
-            f"Background task started: {task_id}", "spawn_background",
+            f"Background task {status}: {task_id}", "spawn_background",
             task_id=task_id, subagent=name, directive_length=len(directive),
         )
 

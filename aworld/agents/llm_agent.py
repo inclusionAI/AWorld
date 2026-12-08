@@ -4015,6 +4015,14 @@ class LLMAgent(BaseAgent[Observation, List[ActionModel]]):
             )
         # MCP servers are tools
         try:
+            acquire_ref = getattr(self.sandbox, "acquire_task_ref", None)
+            root_task_id = None
+            if self.sandbox is not None:
+                root_task_id = getattr(getattr(context, "root", None), "task_id", None) or getattr(
+                    context, "task_id", None
+                )
+                if root_task_id and callable(acquire_ref):
+                    acquire_ref(root_task_id)
             if (
                 self.sandbox
                 and hasattr(self.sandbox, "mcpservers")
@@ -4035,19 +4043,14 @@ class LLMAgent(BaseAgent[Observation, List[ActionModel]]):
                 self.tools.extend(processed_tools)
                 self.tool_mapping = tool_mapping
 
-                root_task_id = (
-                    context.root.task_id
-                    if hasattr(context, "root") and context.root.task_id
-                    else context.task_id
-                )
-                if self.sandbox.metadata is None:
-                    self.sandbox.metadata = {}
-                task_list = self.sandbox.metadata.get("task_list")
-                if task_list is None:
-                    task_list = []
-                    self.sandbox.metadata["task_list"] = task_list
-                if root_task_id and root_task_id not in task_list:
-                    task_list.append(root_task_id)
+                if root_task_id and not callable(acquire_ref):
+                    if self.sandbox.metadata is None:
+                        self.sandbox.metadata = {}
+                    task_list = self.sandbox.metadata.get("task_list")
+                    if task_list is None:
+                        task_list = self.sandbox.metadata["task_list"] = []
+                    if root_task_id not in task_list:
+                        task_list.append(root_task_id)
             else:
                 self.tools.extend(
                     await mcp_tool_desc_transform(self.mcp_servers, self.mcp_config)
