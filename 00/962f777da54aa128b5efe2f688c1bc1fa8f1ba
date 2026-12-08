@@ -1,0 +1,105 @@
+aworld-cli/src/aworld_cli/core/session_restore.py
+  s_aae7b831061b0b::t_15e135826a49fe 67-68,70
+aworld-cli/src/aworld_cli/core/session_transcript.py
+  s_aae7b831061b0b::t_4904615aa32baa 101-104
+  s_aae7b831061b0b::t_15e135826a49fe 5,12,42-43,48,99-100,105-110,159,163-164,172,179-181,184,197
+aworld-cli/src/aworld_cli/core/session_store.py
+  s_aae7b831061b0b::t_272dbf03a104d1 9-11,118-119,146,154,160-169,174,176-184,186-193,196-198,201-202,207-215,218,228-268,280-286,300-323,326-331,334,346
+  s_aae7b831061b0b::t_fb96f35f8f68a0 121,132-133,185,199-200,203-206,375-381
+aworld/core/context/amni/state/common.py
+  s_aae7b831061b0b::t_092f9071bc6ce7 7,71,97-104,125
+aworld/core/context/session_resume.py
+  s_aae7b831061b0b::t_46659bccd16f75 10-11,201-235,237-242,246-253,258-260,262-264,266-269,278-293,295-347
+  s_aae7b831061b0b::t_2cfd7fb52c3a52 137,243-245,254-257,261,265,294
+  s_aae7b831061b0b::t_15e135826a49fe 270-271,277
+  s_aae7b831061b0b::t_a5d2799b4edbd0 272-276
+  s_aae7b831061b0b::t_092f9071bc6ce7 122
+  s_aae7b831061b0b::t_afafe529a93c98 129-136,138-158
+  s_aae7b831061b0b::t_fb96f35f8f68a0 236
+  s_aae7b831061b0b::t_1d4def0a8a81ea 1-9,12-121,123-128,159-200
+aworld/core/context/amni/worksapces.py
+  s_aae7b831061b0b::t_092f9071bc6ce7 5,8,22-24,36-39,95,101-111
+  s_aae7b831061b0b::t_8e4cefa45b694b 96-100
+aworld/core/context/amni/checkpoint/workspace.py
+  s_aae7b831061b0b::t_639627fe1f685a 1-12,14-16,24-26,29-36,39-47,51-53,56-91,94-159,167-176,181,188,191,193-207,209-230
+  s_aae7b831061b0b::t_8e4cefa45b694b 238
+  s_aae7b831061b0b::t_6beeb13a84c2ac 54-55,177-180,192
+  s_aae7b831061b0b::t_a2fcfff10d0d53 231-237
+  s_aae7b831061b0b::t_4904615aa32baa 13,160-166,182-187,189-190
+  s_aae7b831061b0b::t_a5d2799b4edbd0 48-50
+aworld/core/context/amni/__init__.py
+  s_aae7b831061b0b::t_8e4cefa45b694b 899-902
+  s_aae7b831061b0b::t_dfd0e8a4bb2013 1237-1238,1781-1783
+  s_aae7b831061b0b::t_afafe529a93c98 15-20,216,218-219,512-513,787-807,809-815,818-820,838,841,1798,1817,1819-1820,1835-1836,1845-1848,1876-1880,1909
+  s_aae7b831061b0b::t_d7bf9e7688fa2b 511,1239-1240,1256
+aworld/agents/llm_agent.py
+  s_aae7b831061b0b::t_d7bf9e7688fa2b 133,4390-4397,4399,4404-4412
+  s_aae7b831061b0b::t_dfd0e8a4bb2013 4398,4400-4403
+aworld-cli/src/aworld_cli/executors/local.py
+  s_aae7b831061b0b::t_1500cd21b113d9 35,50,194,197-198,200,202,286-305,309-312,314-316,323-332,1113-1118,1121-1124,1133-1140,1149,1179-1194,1196,1341-1347,1969-1977,2065,3226,3228,3232
+  s_aae7b831061b0b::t_2cfd7fb52c3a52 306-307,317,319-321,3073-3076
+  s_aae7b831061b0b::t_fb96f35f8f68a0 1119-1120,1125-1132,1195
+aworld_gateway/router.py
+  s_aae7b831061b0b::t_5dbc09facd9457 321-325
+aworld-cli/src/aworld_cli/acp/session_store.py
+  s_aae7b831061b0b::t_5dbc09facd9457 3-5,10-11,25,27,45-46,51-64
+aworld-cli/src/aworld_cli/acp/server.py
+  s_aae7b831061b0b::t_5af6bab38066e0 18,23,233-242,365-367,370,387-388,536-538,643-645
+aworld/core/context/amni/contexts.py
+  s_aae7b831061b0b::t_a5d2799b4edbd0 142-146,148
+  s_aae7b831061b0b::t_3624a71844ea0a 23,28,173-195,197-199,361,373,394-398,412
+  s_aae7b831061b0b::t_a2fcfff10d0d53 19,21-22,38,40,43,388,433-444,448-470,472-479,481-493,495-500,504-511,524-525,527-529
+  s_aae7b831061b0b::t_8e4cefa45b694b 11,17-18,20,24-25,52,54,372,393,400-411,413-425
+tests/core/test_scoped_checkpoint_resume.py
+  s_aae7b831061b0b::t_a5d2799b4edbd0 38,134,325-333
+  s_aae7b831061b0b::t_fb96f35f8f68a0 301-302,319,322-324
+  s_aae7b831061b0b::t_868d718837410f 1-37,39-97,99-133,135-288,295-300,303-318,320-321,334-384
+  s_aae7b831061b0b::t_8beb9b5b61c297 98
+  s_aae7b831061b0b::t_0dae460681e924 289-294
+aworld/output/storage/artifact_repository.py
+  s_aae7b831061b0b::t_092f9071bc6ce7 11,135,161
+aworld/core/context/amni/services/freedom_space_service.py
+  s_aae7b831061b0b::t_d7bf9e7688fa2b 13,18,231-245
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "00962f777da54aa128b5efe2f688c1bc1fa8f1ba",
+  "prompts": {},
+  "sessions": {
+    "s_aae7b831061b0b": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2538e-a457-7163-954b-891072a7262c",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "wuman.wyf <wuman.wyf@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_092f9071bc6ce7": 1,
+    "t_0dae460681e924": 1,
+    "t_1500cd21b113d9": 1,
+    "t_15e135826a49fe": 1,
+    "t_1d4def0a8a81ea": 1,
+    "t_272dbf03a104d1": 1,
+    "t_2cfd7fb52c3a52": 1,
+    "t_3624a71844ea0a": 1,
+    "t_46659bccd16f75": 1,
+    "t_4904615aa32baa": 1,
+    "t_5af6bab38066e0": 1,
+    "t_5bd9102bf87d89": 1,
+    "t_5dbc09facd9457": 1,
+    "t_639627fe1f685a": 1,
+    "t_6beeb13a84c2ac": 1,
+    "t_868d718837410f": 1,
+    "t_8beb9b5b61c297": 1,
+    "t_8e4cefa45b694b": 1,
+    "t_a2fcfff10d0d53": 1,
+    "t_a5d2799b4edbd0": 1,
+    "t_afafe529a93c98": 1,
+    "t_d7bf9e7688fa2b": 1,
+    "t_dfd0e8a4bb2013": 1,
+    "t_fb96f35f8f68a0": 1
+  }
+}
