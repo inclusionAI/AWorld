@@ -96,7 +96,7 @@ def test_pep660_editable_install_uses_canonical_namespace(artifacts):
         ),
         cwd=work,
     )
-    assert json.loads(run(str(environment / "bin/aworld-cli"), "run", "--demo", "--no-skills", "--task", "editable", "--json", cwd=work))["status"] == "completed"
+    assert json.loads(run(str(environment / "bin/aworld-cli"), "--minimal", "run", "--demo", "--no-skills", "--task", "editable", "--json", cwd=work))["status"] == "completed"
 
 
 def test_installed_wheel_reuses_the_real_provider_outside_checkout(artifacts):
