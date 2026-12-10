@@ -2,7 +2,7 @@ from typing import Dict, List, Any, Optional
 
 from aworld.sandbox.base import BaseSandbox
 from aworld.sandbox.models import SandboxEnvType
-from aworld.sandbox.implementations import DockerSandbox, Sandbox
+from aworld.sandbox.implementations import DockerSandbox, FlooSandbox, Sandbox
 from aworld.sandbox.builder import SandboxBuilder
 
 DefaultSandbox = Sandbox
@@ -10,6 +10,7 @@ DefaultSandbox = Sandbox
 SANDBOX_CLASS_MAP = {
     SandboxEnvType.LOCAL: Sandbox,
     SandboxEnvType.DOCKER: DockerSandbox,
+    SandboxEnvType.FLOO: FlooSandbox,
 }
 
 
@@ -49,6 +50,7 @@ def create_sandbox(
 __all__ = [
     "Sandbox",
     "DockerSandbox",
+    "FlooSandbox",
     "BaseSandbox",
     "DefaultSandbox",
     "SandboxEnvType",
