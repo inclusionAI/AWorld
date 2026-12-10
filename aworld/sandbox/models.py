@@ -21,6 +21,7 @@ class SandboxEnvType(Enum):
     K8S = 2
     SUPERCOMPUTER = 3
     DOCKER = 4
+    FLOO = 5
 
 
 
