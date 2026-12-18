@@ -1560,6 +1560,8 @@ def test_repeated_unapplied_continues_activate_one_convergence_phase() -> None:
     guidance = consume_execution_protocol_guidance(context, "agent")
     assert guidance is not None
     assert guidance.startswith("AWorld convergence constraint:")
+    assert "Ordinary Tools remain available" not in guidance
+    assert "Read-only Tool calls are blocked unless registered as validation" in guidance
     assert "smallest honest inspectable candidate" in guidance
     telemetry = build_execution_protocol_telemetry(context, "agent")
     assert telemetry["consecutive_unapplied_replans"] == 2
