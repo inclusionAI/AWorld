@@ -8410,10 +8410,9 @@ def consume_execution_protocol_guidance(context, agent_id: str) -> str | None:
         if state.convergence_stage is ConvergenceStage.PRODUCE_CANDIDATE:
             return (
                 "AWorld convergence constraint: repeated planning checkpoints "
-                "did not produce an applied replan. Ordinary Tools remain "
-                "available, but the execution phase is now constrained: create "
-                "or modify the smallest honest inspectable candidate next. Do "
-                "not resume broad read-only exploration. If no safe candidate "
+                "did not produce an applied replan. Read-only Tool calls are "
+                "blocked unless registered as validation. Create or modify the "
+                "smallest honest inspectable candidate next. If no safe candidate "
                 "can be produced from current evidence, submit uncertainty "
                 "accurately instead of continuing reconnaissance."
                 + convergence_deadline_suffix
