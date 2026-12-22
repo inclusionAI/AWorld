@@ -31,7 +31,7 @@ dependencies = [
     "socksio>=1.0.0",
     "reportlab~=4.4.3",
     "markdown~=3.7",
-    "weasyprint~=65.0",
+    "weasyprint>=65,<71",
     "faster-whisper~=1.2.1",
     "yt-dlp>=2026.1.29",
 ]
