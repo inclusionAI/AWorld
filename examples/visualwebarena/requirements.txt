@@ -139,7 +139,7 @@ types-tqdm==4.66.0.1
 typing_extensions==4.7.1
 tzdata==2023.3
 urllib3==2.0.4
-virtualenv==20.24.5
+virtualenv==21.14.13
 wcwidth==0.2.8
 websockets==11.0.3
 xxhash==3.3.0
