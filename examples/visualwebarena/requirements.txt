@@ -138,7 +138,7 @@ types-requests==2.31.0.10
 types-tqdm==4.66.0.1
 typing_extensions==4.7.1
 tzdata==2023.3
-urllib3==2.0.4
+urllib3==2.8.0
 virtualenv==20.24.5
 wcwidth==0.2.8
 websockets==11.0.3
