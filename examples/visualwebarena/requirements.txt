@@ -33,7 +33,7 @@ fastjsonschema==2.18.1
 filelock==3.12.2
 fonttools==4.43.1
 frozenlist==1.4.0
-fsspec==2023.6.0
+fsspec==2026.6.0
 google-api-core==2.15.0
 google-auth==2.26.1
 google-cloud-aiplatform==1.38.1
