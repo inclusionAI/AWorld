@@ -103,7 +103,8 @@ def _normalize_tool_content(value: Any) -> list[dict[str, str]]:
             ]
         if isinstance(decoded, dict):
             return [_normalize_content_part(json.dumps(decoded, ensure_ascii=False))]
-        return [_normalize_content_part(decoded)]
+        # Keep JSON numbers, booleans and null in their original wire format.
+        return [_normalize_content_part(decoded if isinstance(decoded, str) else value)]
     if isinstance(value, dict):
         return [_normalize_content_part(json.dumps(value, ensure_ascii=False))]
     return [_normalize_content_part(value)]
