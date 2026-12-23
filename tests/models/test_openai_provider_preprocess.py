@@ -166,3 +166,10 @@ def test_openai_provider_get_openai_params_avoids_stream_option_leakage():
 
     assert 'llm_params = dict(self.kwargs.get("params", {}))' in source
     assert 'llm_params.pop("stream_options", None)' in source
+
+
+def test_tool_output_preserves_json_literals():
+    for raw in ("true", "false", "null", "1e2", "ordinary text"):
+        messages = [{"role": "tool", "tool_call_id": "call_1", "content": raw}]
+        processed = sanitize_openai_messages(messages)
+        assert processed[0]["content"] == [{"type": "text", "text": raw}]
