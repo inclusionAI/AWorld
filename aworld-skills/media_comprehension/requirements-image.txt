@@ -1,0 +1,2 @@
+# Exact pins for reproducible media_comprehension installs.
+Pillow==11.3.0
