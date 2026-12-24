@@ -1,0 +1,5 @@
+# Exact pins for reproducible media_comprehension installs.
+Pillow==11.3.0
+opencv-python==4.11.0.86
+moviepy==2.2.1
+scenedetect[opencv]==0.6.7.1

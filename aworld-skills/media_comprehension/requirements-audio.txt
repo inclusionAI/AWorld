@@ -1,0 +1,2 @@
+# Exact pins for reproducible media_comprehension installs.
+openai-whisper==20250625

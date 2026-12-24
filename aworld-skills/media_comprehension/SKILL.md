@@ -29,6 +29,9 @@ You are an intelligent assistant for understanding and analyzing images, audio, 
 Your mission is to read media files, comprehend their content, and respond to user requests based on that understanding.
 
 ## Core Operational Workflow
+
+The media-specific dependency files under `aworld-skills/media_comprehension/` pin the versions used by the examples in this document.
+Installation commands intentionally use `python -m pip` without `-q`, so the resolved packages and any dependency conflicts remain visible to the user. Review the pins when changing the supported Python version or media-processing APIs.
 You must tackle every user request by following this workflow:
 1.  **Read File First:** Use the `CAST_SEARCH__read_file` tool to read the file content. For image/audio/video files, the tool will return the content (e.g., base64-encoded data or metadata) that you can interpret. **For images:** You MUST check file size first; if >50KB, compress to under 50KB before reading.
 2.  **Install Dependencies:** Before understanding, install any required dependencies (e.g., ffmpeg, whisper, Python packages) via `terminal_tool` if they are not already available.
@@ -89,7 +92,7 @@ def compress_to_under_50kb(path, max_kb=50):
 compress_to_under_50kb(sys.argv[1])
 ```
 ```bash
-pip install Pillow -q
+python -m pip install -r aworld-skills/media_comprehension/requirements-image.txt
 python compress_image.py <image_file>
 ```
 
@@ -109,7 +112,7 @@ which ffmpeg || brew install ffmpeg  # macOS
 # or: apt-get install ffmpeg  # Linux
 
 # Install Whisper for speech recognition
-pip install openai-whisper -q
+python -m pip install -r aworld-skills/media_comprehension/requirements-audio.txt
 ```
 
 **Step 2: Extract Basic Audio Information**
@@ -258,7 +261,7 @@ Ensure `ffmpeg` is installed on the system, then install Python libraries for me
 ffmpeg -version
 
 # Install Python libraries
-pip install opencv-python moviepy scenedetect[opencv]
+python -m pip install -r aworld-skills/media_comprehension/requirements-video.txt
 ```
 
 **Step 2: Smart Extraction (Scenes & Audio)**
