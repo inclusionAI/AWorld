@@ -283,7 +283,8 @@ async def create_mcp_server_container(
             volumes=volumes,
             environments=image_env,
             mem_limit=mcp_container_mem_limit,
-            privileged=True,
+            cap_drop=["ALL"],
+            security_opt=["no-new-privileges:true"],
         )
 
         logger.info(
