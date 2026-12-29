@@ -65,6 +65,8 @@ async def run_async(
     cpu_quota: int = 90000,
     mem_limit: str = "2G",
     privileged: bool = False,
+    cap_drop: list[str] | None = None,
+    security_opt: list[str] | None = None,
 ):
     try:
         return await asyncio.to_thread(
@@ -79,6 +81,8 @@ async def run_async(
             cpu_quota,
             mem_limit,
             privileged,
+            cap_drop,
+            security_opt,
         )
     except BaseException as e:
         logger.error(f"Error in run_async: {e}")
@@ -229,6 +233,8 @@ def run(
     cpu_quota: int = 90000,
     mem_limit: str = "2G",
     privileged: bool = False,
+    cap_drop: list[str] | None = None,
+    security_opt: list[str] | None = None,
 ):
     logger.info(
         f"Creating container {container_name} with args: {{'name': {container_name}, 'image': {image_id}, 'ports': {ports}, 'volumes': {volumes}, 'environments': {environments}}}"
@@ -246,6 +252,8 @@ def run(
             cpu_quota=cpu_quota,
             mem_limit=mem_limit,
             privileged=privileged,
+            cap_drop=cap_drop,
+            security_opt=security_opt,
         )
         logger.info(f"Created container {container_name} response: {container}")
         return container
